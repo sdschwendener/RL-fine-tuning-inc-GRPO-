@@ -1,0 +1,513 @@
+use rust_grpo::{clipped_policy_gradient, group_advantages};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::error::Error;
+use std::io::{BufRead, BufReader, Write};
+use std::path::Path;
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+
+type Result<T> = std::result::Result<T, Box<dyn Error>>;
+
+#[derive(Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+struct Job {
+    model: String,
+    revision: Option<String>,
+    dataset: String,
+    output: String,
+    mode: String,
+    device: String,
+    reference_device: Option<String>,
+    gpu_memory_gib: Vec<u32>,
+    trust_tokenizer_code: bool,
+    dtype: String,
+    group_size: usize,
+    rollout_batch_size: usize,
+    max_new_tokens: usize,
+    max_context: usize,
+    steps: usize,
+    epochs: usize,
+    learning_rate: f64,
+    optimizer: String,
+    clip: f64,
+    kl_weight: f64,
+    seed: u64,
+    lora_rank: usize,
+    lora_alpha: usize,
+    lora_targets: Vec<String>,
+    gradient_checkpointing: bool,
+    merge_lora: bool,
+    reward_program: Option<String>,
+    eval_dataset: Option<String>,
+    resume_from: Option<String>,
+    checkpoint_dir: Option<String>,
+    checkpoint_every: usize,
+}
+
+impl Default for Job {
+    fn default() -> Self {
+        Self {
+            model: String::new(),
+            revision: None,
+            dataset: String::new(),
+            output: String::new(),
+            mode: "lora".into(),
+            device: "auto".into(),
+            reference_device: None,
+            gpu_memory_gib: Vec::new(),
+            trust_tokenizer_code: false,
+            dtype: "auto".into(),
+            group_size: 4,
+            rollout_batch_size: 1,
+            max_new_tokens: 16,
+            max_context: 1024,
+            steps: 10,
+            epochs: 2,
+            learning_rate: 1e-4,
+            optimizer: "adamw".into(),
+            clip: 0.2,
+            kl_weight: 0.01,
+            seed: 42,
+            lora_rank: 8,
+            lora_alpha: 16,
+            lora_targets: vec!["all-linear".into()],
+            gradient_checkpointing: false,
+            merge_lora: false,
+            reward_program: None,
+            eval_dataset: None,
+            resume_from: None,
+            checkpoint_dir: None,
+            checkpoint_every: 0,
+        }
+    }
+}
+
+impl Job {
+    fn validate(&self) -> Result<()> {
+        if self.model.is_empty() || self.dataset.is_empty() || self.output.is_empty() {
+            return Err("model, dataset, and output are required".into());
+        }
+        if self.checkpoint_dir.is_some() != (self.checkpoint_every > 0) {
+            return Err("set checkpoint_dir and a positive checkpoint_every together".into());
+        }
+        if Path::new(&self.output).exists() {
+            return Err("output must be a new directory".into());
+        }
+        if !matches!(self.mode.as_str(), "full" | "lora")
+            || !matches!(self.dtype.as_str(), "auto" | "float32" | "bfloat16")
+            || !matches!(self.optimizer.as_str(), "adamw" | "adafactor")
+            || self.group_size < 2
+            || self.rollout_batch_size == 0
+            || self.max_new_tokens == 0
+            || self.max_context <= self.max_new_tokens
+            || self.steps == 0
+            || self.epochs == 0
+            || !self.learning_rate.is_finite()
+            || self.learning_rate <= 0.0
+            || !(0.0..1.0).contains(&self.clip)
+            || !self.kl_weight.is_finite()
+            || self.kl_weight < 0.0
+            || (self.mode == "lora"
+                && (self.lora_rank == 0 || self.lora_alpha == 0 || self.lora_targets.is_empty()))
+            || (self.mode == "full" && self.merge_lora)
+        {
+            return Err("invalid training configuration".into());
+        }
+        Ok(())
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Example {
+    prompt: Option<String>,
+    messages: Option<Vec<Message>>,
+    answer: String,
+}
+
+#[derive(Deserialize, serde::Serialize)]
+struct Message {
+    role: String,
+    content: String,
+}
+
+#[derive(Deserialize)]
+struct Rollout {
+    tokens: Vec<i64>,
+    old: Vec<f64>,
+    text: String,
+}
+
+struct Backend {
+    child: Child,
+    input: ChildStdin,
+    output: BufReader<ChildStdout>,
+}
+
+impl Backend {
+    fn spawn() -> Result<Self> {
+        let python = std::env::var_os("GRPO_PYTHON").unwrap_or_else(|| "python3".into());
+        let worker = std::env::var_os("GRPO_WORKER").unwrap_or_else(|| {
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("python/hf_worker.py")
+                .into_os_string()
+        });
+        let mut child = Command::new(python)
+            .arg(worker)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()?;
+        let input = child.stdin.take().ok_or("worker stdin unavailable")?;
+        let output = BufReader::new(child.stdout.take().ok_or("worker stdout unavailable")?);
+        Ok(Self {
+            child,
+            input,
+            output,
+        })
+    }
+
+    fn call<T: DeserializeOwned>(&mut self, request: Value) -> Result<T> {
+        serde_json::to_writer(&mut self.input, &request)?;
+        writeln!(self.input)?;
+        self.input.flush()?;
+        let mut line = String::new();
+        if self.output.read_line(&mut line)? == 0 {
+            return Err("Hugging Face worker closed its response stream".into());
+        }
+        let response: Value = serde_json::from_str(&line)?;
+        if let Some(error) = response.get("error").and_then(Value::as_str) {
+            return Err(format!("Hugging Face worker: {error}").into());
+        }
+        Ok(serde_json::from_value(
+            response
+                .get("result")
+                .ok_or("missing worker result")?
+                .clone(),
+        )?)
+    }
+}
+
+impl Drop for Backend {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn rewards(job: &Job, row: &Example, rollouts: &[Rollout]) -> Result<Vec<f64>> {
+    let Some(program) = &job.reward_program else {
+        return Ok(rollouts
+            .iter()
+            .map(|rollout| f64::from(rollout.text.trim() == row.answer.trim()))
+            .collect());
+    };
+    let mut child = Command::new(program)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let mut input = child
+        .stdin
+        .take()
+        .ok_or("reward program stdin unavailable")?;
+    let request = json!({
+        "prompt": row.prompt, "messages": row.messages, "answer": row.answer,
+        "completions": rollouts.iter().map(|rollout| &rollout.text).collect::<Vec<_>>()
+    });
+    let sent = serde_json::to_writer(&mut input, &request);
+    drop(input);
+    let output = child.wait_with_output()?;
+    sent?;
+    if !output.status.success() {
+        return Err(format!("reward program exited with {}", output.status).into());
+    }
+    let scores: Vec<f64> = serde_json::from_slice(&output.stdout)?;
+    if scores.len() != rollouts.len() || scores.iter().any(|score| !score.is_finite()) {
+        return Err("reward program must return one finite number per completion".into());
+    }
+    Ok(scores)
+}
+
+fn load_examples(path: &str) -> Result<Vec<Example>> {
+    let text = std::fs::read_to_string(path)?;
+    let examples = text
+        .lines()
+        .enumerate()
+        .filter(|(_, line)| !line.trim().is_empty())
+        .map(|(i, line)| {
+            serde_json::from_str::<Example>(line)
+                .map_err(|error| format!("dataset line {}: {error}", i + 1))
+        })
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    if examples.is_empty()
+        || examples.iter().any(|row| {
+            row.prompt.is_some() == row.messages.is_some()
+                || row
+                    .prompt
+                    .as_ref()
+                    .is_some_and(|prompt| prompt.trim().is_empty())
+                || row.messages.as_ref().is_some_and(Vec::is_empty)
+                || row.answer.trim().is_empty()
+        })
+    {
+        return Err("dataset requires examples with one nonempty prompt or messages field and a nonempty answer".into());
+    }
+
+    Ok(examples)
+}
+
+fn sample_group(
+    job: &Job,
+    row: &Example,
+    backend: &mut Backend,
+    eval_seed: Option<u64>,
+) -> Result<(Vec<i64>, Vec<Rollout>)> {
+    let prompt: Vec<i64> = backend.call(json!({
+        "op": "encode", "prompt": row.prompt, "messages": row.messages,
+        "limit": job.max_context - job.max_new_tokens
+    }))?;
+    let mut rollouts = Vec::new();
+    while rollouts.len() < job.group_size {
+        let count = job.rollout_batch_size.min(job.group_size - rollouts.len());
+        let mut request =
+            json!({"op": "sample", "prompt": prompt, "count": count, "length": job.max_new_tokens});
+        if let Some(seed) = eval_seed {
+            request["op"] = json!("eval_sample");
+            request["seed"] = json!(seed.wrapping_add(rollouts.len() as u64));
+        }
+        let batch: Vec<Rollout> = backend.call(request)?;
+        if batch.len() != count
+            || batch.iter().any(|r| {
+                r.tokens.is_empty()
+                    || r.tokens.len() != r.old.len()
+                    || r.old.iter().any(|log| !log.is_finite())
+            })
+        {
+            return Err("invalid rollout response".into());
+        }
+        rollouts.extend(batch);
+    }
+    Ok((prompt, rollouts))
+}
+
+fn evaluate(
+    job: &Job,
+    rows: &[Example],
+    backend: &mut Backend,
+    step: usize,
+    rank: usize,
+    world: usize,
+) -> Result<()> {
+    let mut total = 0.0;
+    let mut count = 0;
+    for i in (rank..rows.len()).step_by(world) {
+        let row = &rows[i];
+        let seed = job
+            .seed
+            .wrapping_add((i as u64).wrapping_mul(job.group_size as u64));
+        let (_, rollouts) = sample_group(job, row, backend, Some(seed))?;
+        total += rewards(job, row, &rollouts)?.iter().sum::<f64>();
+        count += rollouts.len();
+    }
+    let (count_mean, total_mean): (f64, f64) = if world > 1 {
+        backend.call(json!({"op": "rank_means", "values": [count, total]}))?
+    } else {
+        (count as f64, total)
+    };
+    if rank == 0 {
+        println!(
+            "evaluation step {step} prompts {} mean_reward {:.6}",
+            rows.len(),
+            total_mean / count_mean
+        );
+    }
+    Ok(())
+}
+
+fn train(path: &str) -> Result<()> {
+    let job: Job = serde_json::from_reader(std::fs::File::open(path)?)?;
+    job.validate()?;
+    let examples = load_examples(&job.dataset)?;
+    let evaluation = job.eval_dataset.as_deref().map(load_examples).transpose()?;
+    let mut backend = Backend::spawn()?;
+    let mut request = serde_json::to_value(&job)?;
+    request["op"] = json!("load");
+    let info: Value = backend.call(request)?;
+    let rank: usize = serde_json::from_value(info["rank"].clone())?;
+    let world: usize = serde_json::from_value(info["world_size"].clone())?;
+    let start: usize = serde_json::from_value(info["completed_steps"].clone())?;
+    if start > job.steps {
+        return Err("checkpoint has already passed the requested total steps".into());
+    }
+    if rank == 0 {
+        println!("backend {info}");
+    }
+    if let Some(rows) = &evaluation {
+        evaluate(&job, rows, &mut backend, start, rank, world)?;
+    }
+    for step in start..job.steps {
+        let example = step
+            .checked_mul(world)
+            .and_then(|n| n.checked_add(rank))
+            .ok_or("prompt index overflow")?;
+        let row = &examples[example % examples.len()];
+        let (prompt, rollouts) = sample_group(&job, row, &mut backend, None)?;
+        let rewards = rewards(&job, row, &rollouts)?;
+        let advantages = group_advantages(&rewards);
+        let local_tokens = rollouts.iter().map(|r| r.tokens.len()).sum::<usize>();
+        let local_reward = rewards.iter().sum::<f64>() / rewards.len() as f64;
+        let (tokens, mean_reward): (f64, f64) = if world == 1 {
+            (local_tokens as f64, local_reward)
+        } else {
+            backend.call(json!({"op": "rank_means", "values": [local_tokens, local_reward]}))?
+        };
+        let mut max_gradient = 0.0_f64;
+        for _ in 0..job.epochs {
+            for (rollout, advantage) in rollouts.iter().zip(&advantages) {
+                let current: Vec<f64> = backend.call(json!({
+                    "op": "score", "prompt": prompt, "completion": rollout.tokens
+                }))?;
+                if current.len() != rollout.old.len() || current.iter().any(|log| !log.is_finite())
+                {
+                    return Err("invalid policy score response".into());
+                }
+                let gradient: Vec<_> = current
+                    .iter()
+                    .zip(&rollout.old)
+                    .map(|(&now, &old)| {
+                        -clipped_policy_gradient(now, old, *advantage, job.clip) / tokens
+                    })
+                    .collect();
+                if gradient.iter().any(|value| !value.is_finite()) {
+                    return Err("importance sampling produced a non-finite gradient".into());
+                }
+                let _: () = backend.call(json!({
+                    "op": "backward", "gradient": gradient, "kl_scale": job.kl_weight / tokens
+                }))?;
+            }
+            let gradient_norm: f64 = backend.call(json!({"op": "step"}))?;
+            max_gradient = max_gradient.max(gradient_norm);
+        }
+        if rank == 0 {
+            println!(
+                "step {} reward {:.3} gradient_norm {:.6}",
+                step + 1,
+                mean_reward,
+                max_gradient
+            );
+        }
+        if let Some(dir) = &job.checkpoint_dir {
+            let completed = step + 1;
+            if completed % job.checkpoint_every == 0 || completed == job.steps {
+                let path = Path::new(dir).join(format!("step-{completed}"));
+                let _: () = backend
+                    .call(json!({"op": "checkpoint", "path": path, "completed": completed}))?;
+            }
+        }
+    }
+    if let Some(rows) = evaluation.filter(|_| start < job.steps) {
+        evaluate(&job, &rows, &mut backend, job.steps, rank, world)?;
+    }
+    let _: () = backend.call(json!({"op": "save", "path": job.output, "merge": job.merge_lora}))?;
+    let _: () = backend.call(json!({"op": "close"}))?;
+    if !backend.child.wait()?.success() {
+        return Err("training worker failed during shutdown".into());
+    }
+    if rank == 0 {
+        println!("saved {}", job.output);
+    }
+    Ok(())
+}
+
+fn gguf_export(checkpoint: &str, output: &str) -> Result<()> {
+    let source = Path::new(checkpoint);
+    if !source.join("config.json").is_file() {
+        return Err("provide a saved full or merged Hugging Face checkpoint directory".into());
+    }
+    let converter = std::env::var_os("GRPO_GGUF_CONVERTER")
+        .ok_or("set GRPO_GGUF_CONVERTER to llama.cpp convert_hf_to_gguf.py")?;
+    let python = std::env::var_os("GRPO_PYTHON").unwrap_or_else(|| "python3".into());
+    let reservation = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(output)?;
+    drop(reservation);
+    let result = (|| -> Result<()> {
+        let status = Command::new(python)
+            .arg(converter)
+            .arg(source)
+            .args(["--outfile", output, "--outtype", "f16"])
+            .status()?;
+        if !status.success() {
+            return Err(format!("GGUF converter exited with {status}").into());
+        }
+        check_gguf(output)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        std::fs::remove_file(output)?;
+    }
+    result
+}
+
+fn check_gguf(model: &str) -> Result<()> {
+    use std::io::Read;
+    let mut magic = [0; 4];
+    std::fs::File::open(model)?.read_exact(&mut magic)?;
+    if &magic != b"GGUF" {
+        return Err("expected a GGUF file".into());
+    }
+    Ok(())
+}
+
+fn gguf_rollout(model: &str, prompt: &str, tokens: &str, seed: &str) -> Result<()> {
+    check_gguf(model)?;
+    if prompt.is_empty() || tokens.parse::<u32>()? == 0 {
+        return Err("provide a nonempty prompt and a positive token limit".into());
+    }
+    let _: u32 = seed.parse()?;
+    let executable =
+        std::env::var_os("GRPO_LLAMA_COMPLETION").unwrap_or_else(|| "llama-completion".into());
+    let status = Command::new(executable)
+        .args([
+            "--model",
+            model,
+            "--prompt",
+            prompt,
+            "--n-predict",
+            tokens,
+            "--seed",
+            seed,
+        ])
+        .args(["--no-display-prompt", "--no-conversation", "--simple-io"])
+        .stdin(Stdio::null())
+        .status()?;
+    if !status.success() {
+        return Err(format!("llama-completion exited with {status}").into());
+    }
+    Ok(())
+}
+
+const USAGE: &str = "Usage:\n  grpo-hf train JOB.json\n  grpo-hf gguf-export CHECKPOINT OUT.gguf\n  grpo-hf gguf-rollout MODEL.gguf PROMPT TOKENS SEED";
+
+fn main() -> Result<()> {
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    match args.as_slice() {
+        [command, path] if command == "train" => train(path),
+        [command, checkpoint, output] if command == "gguf-export" => {
+            gguf_export(checkpoint, output)
+        }
+        [command, model, prompt, tokens, seed] if command == "gguf-rollout" => {
+            gguf_rollout(model, prompt, tokens, seed)
+        }
+        [] => {
+            println!("{USAGE}");
+            Ok(())
+        }
+        [arg] if arg == "--help" || arg == "-h" => {
+            println!("{USAGE}");
+            Ok(())
+        }
+        _ => Err(USAGE.into()),
+    }
+}

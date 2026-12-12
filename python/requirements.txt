@@ -1,0 +1,8 @@
+# Install PyTorch for the desired accelerator before installing this file.
+transformers==5.27.0
+peft==0.22.0
+accelerate==1.16.0
+safetensors==0.8.0
+# MoonshotAI tokenizer dependencies
+tiktoken==0.14.0
+blobfile==3.3.0

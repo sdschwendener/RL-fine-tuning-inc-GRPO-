@@ -229,7 +229,8 @@ impl Trainer {
                     advantage: 0.0,
                 });
             }
-            for (rollout, advantage) in rollouts[start..].iter_mut().zip(normalize(&scores)) {
+            for (rollout, advantage) in rollouts[start..].iter_mut().zip(group_advantages(&scores))
+            {
                 rollout.advantage = advantage;
             }
         }
@@ -281,7 +282,8 @@ impl Trainer {
     }
 }
 
-fn normalize(scores: &[f64]) -> Vec<f64> {
+/// Standardizes finite rewards within a single prompt group.
+pub fn group_advantages(scores: &[f64]) -> Vec<f64> {
     let scale = scores.iter().map(|score| score.abs()).fold(0.0, f64::max);
     if scale == 0.0 || scores.iter().all(|score| *score == scores[0]) {
         return vec![0.0; scores.len()];
@@ -296,6 +298,19 @@ fn normalize(scores: &[f64]) -> Vec<f64> {
         .collect()
 }
 
+/// Derivative of the clipped policy objective with respect to the selected token's
+/// current log probability. Negate the result when using gradient descent.
+pub fn clipped_policy_gradient(current_log: f64, old_log: f64, advantage: f64, clip: f64) -> f64 {
+    let ratio = (current_log - old_log).exp();
+    let clipped =
+        (advantage > 0.0 && ratio > 1.0 + clip) || (advantage < 0.0 && ratio < 1.0 - clip);
+    if clipped || advantage == 0.0 {
+        0.0
+    } else {
+        ratio * advantage
+    }
+}
+
 fn output_gradient(
     current: &[f64],
     reference: &[f64],
@@ -304,14 +319,7 @@ fn output_gradient(
     advantage: f64,
     config: Config,
 ) -> Vec<f64> {
-    let ratio = (current[token] - old_log).exp();
-    let clipped = (advantage > 0.0 && ratio > 1.0 + config.clip)
-        || (advantage < 0.0 && ratio < 1.0 - config.clip);
-    let policy = if clipped || advantage == 0.0 {
-        0.0
-    } else {
-        ratio * advantage
-    };
+    let policy = clipped_policy_gradient(current[token], old_log, advantage, config.clip);
     let kl: f64 = current
         .iter()
         .zip(reference)
@@ -335,8 +343,8 @@ mod tests {
 
     #[test]
     fn equal_rewards_have_zero_advantage() {
-        assert_eq!(normalize(&[0.1; 7]), vec![0.0; 7]);
-        assert_eq!(normalize(&[-1.0, 1.0]), vec![-1.0, 1.0]);
+        assert_eq!(group_advantages(&[0.1; 7]), vec![0.0; 7]);
+        assert_eq!(group_advantages(&[-1.0, 1.0]), vec![-1.0, 1.0]);
     }
 
     #[test]

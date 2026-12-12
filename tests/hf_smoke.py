@@ -1,0 +1,172 @@
+"""Offline integration test of the Rust driver using tiny HF-format checkpoints."""
+
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+from peft import PeftModel
+from safetensors.torch import load_file, save_file
+from tokenizers import Tokenizer
+from tokenizers.models import BPE
+from tokenizers.pre_tokenizers import Whitespace
+import torch
+from transformers import (
+    AutoModelForCausalLM,
+    AutoModelForImageTextToText,
+    FineGrainedFP8Config,
+    DeepseekV3Config,
+    DeepseekV3ForCausalLM,
+    LlamaConfig,
+    LlamaForCausalLM,
+    PreTrainedTokenizerFast,
+    Qwen3_5TextConfig,
+    Qwen3_5Config,
+    Qwen3_5ForConditionalGeneration,
+)
+
+
+def make_checkpoint(path, architecture):
+    tokens = ["[PAD]", "[EOS]", "[UNK]", "p", "r", "b", "g", "w"]
+    tokenizer = Tokenizer(BPE({token: i for i, token in enumerate(tokens)}, [], unk_token="[UNK]"))
+    tokenizer.pre_tokenizer = Whitespace()
+    PreTrainedTokenizerFast(
+        tokenizer_object=tokenizer,
+        eos_token="[EOS]",
+        unk_token="[UNK]",
+        pad_token="[PAD]",
+        chat_template="{% for message in messages %}{{ message['content'] }}{% endfor %}",
+    ).save_pretrained(path)
+    kwargs = dict(
+        vocab_size=len(tokens), hidden_size=32, intermediate_size=64,
+        num_hidden_layers=1, num_attention_heads=4, num_key_value_heads=2,
+        head_dim=8, max_position_embeddings=64, eos_token_id=1, pad_token_id=0,
+    )
+    torch.manual_seed(4)
+    if architecture == "llama":
+        model = LlamaForCausalLM(LlamaConfig(**kwargs))
+    elif architecture == "kimi":
+        kwargs.pop("head_dim")
+        kwargs.update(
+            num_hidden_layers=2, num_key_value_heads=4, first_k_dense_replace=1,
+            q_lora_rank=8, kv_lora_rank=8, qk_rope_head_dim=4, qk_nope_head_dim=4,
+            v_head_dim=8, moe_intermediate_size=16, n_routed_experts=4,
+            n_shared_experts=1, n_group=1, topk_group=1, num_experts_per_tok=2,
+        )
+        model = DeepseekV3ForCausalLM(DeepseekV3Config(**kwargs))
+    else:
+        kwargs.update(
+            num_hidden_layers=4,
+            layer_types=["linear_attention"] * 3 + ["full_attention"],
+            linear_num_key_heads=2, linear_num_value_heads=2,
+            linear_key_head_dim=8, linear_value_head_dim=8,
+        )
+        model = Qwen3_5ForConditionalGeneration(Qwen3_5Config(
+            text_config=Qwen3_5TextConfig(**kwargs),
+            vision_config=dict(depth=1, hidden_size=16, intermediate_size=32,
+                               num_heads=2, out_hidden_size=32, num_position_embeddings=16),
+        ))
+    # The saved inference policy suppresses the reward token. The training
+    # sampler needs to use unmodified model probabilities.
+    model.generation_config.suppress_tokens = [4]
+    model.save_pretrained(path, max_shard_size="10KB")
+
+
+    if architecture == "kimi":
+        # Match K2's on-disk block-FP8 format, including individual routed experts.
+        index_path = path / "model.safetensors.index.json"
+        index = json.loads(index_path.read_text())
+        total_bytes = 0
+        for shard in path.glob("*.safetensors"):
+            tensors = load_file(shard)
+            for name, weight in list(tensors.items()):
+                if (name.endswith(".weight") and weight.ndim == 2 and name.startswith("model.layers.")
+                        and not name.endswith("mlp.gate.weight")):
+                    rows, cols = weight.shape
+                    blocks = weight.reshape(rows // 4, 4, cols // 4, 4)
+                    scale = blocks.abs().amax(dim=(1, 3)).clamp_min(1e-12) / 448
+                    tensors[name] = (blocks / scale[:, None, :, None]).reshape_as(weight).to(torch.float8_e4m3fn)
+                    tensors[name + "_scale_inv"] = scale
+                    index["weight_map"][name + "_scale_inv"] = shard.name
+            total_bytes += sum(t.numel() * t.element_size() for t in tensors.values())
+            save_file(tensors, shard, metadata={"format": "pt"})
+        index["metadata"]["total_size"] = total_bytes
+        index_path.write_text(json.dumps(index))
+        config_path = path / "config.json"
+        config = json.loads(config_path.read_text())
+        config["model_type"] = "kimi_k2"
+        config["quantization_config"] = {"quant_method": "fp8", "weight_block_size": [4, 4]}
+        config_path.write_text(json.dumps(config))
+
+
+def logits(model):
+    with torch.no_grad():
+        return model.eval()(input_ids=torch.tensor([[3]]), use_cache=False).logits
+
+
+def run(binary, root, architecture, mode, device="cpu"):
+    checkpoint = root / architecture
+    if not checkpoint.exists():
+        make_checkpoint(checkpoint, architecture)
+    dataset = root / "prompts.jsonl"
+    dataset.write_text(json.dumps({"messages": [{"role": "user", "content": "p"}], "answer": "r"}) + "\n")
+    output = root / f"{architecture}-{mode}"
+    job = root / "job.json"
+    job.write_text(json.dumps({
+        "model": str(checkpoint), "dataset": str(dataset), "output": str(output),
+        "device": device, "mode": mode, "lora_rank": 2, "lora_alpha": 4,
+        "steps": 3, "epochs": 2, "group_size": 24, "rollout_batch_size": 6,
+        "max_new_tokens": 1, "max_context": 32, "learning_rate": 0.005,
+        "gradient_checkpointing": mode == "lora",
+        "optimizer": "adafactor" if architecture == "qwen" and mode == "full" else "adamw",
+    }))
+    result = subprocess.run(
+        [binary, "train", str(job)],
+        env={**os.environ, "GRPO_PYTHON": sys.executable, "HF_HUB_OFFLINE": "1"},
+        text=True, stdout=subprocess.PIPE, check=True,
+    )
+    print(result.stdout, end="")
+    norms = [float(line.rsplit(" ", 1)[1]) for line in result.stdout.splitlines() if line.startswith("step ")]
+    assert len(norms) == 3 and any(norm > 0 for norm in norms), norms
+    backend = json.loads(next(line[8:] for line in result.stdout.splitlines() if line.startswith("backend ")))
+    expected_device = torch.device(device)
+    assert all(torch.device(used).type == expected_device.type and
+               (expected_device.index is None or torch.device(used).index == expected_device.index)
+               for used in backend["parameter_devices"])
+    auto = AutoModelForImageTextToText if architecture == "qwen" else AutoModelForCausalLM
+    options = {"config": DeepseekV3Config.from_dict({
+        **json.loads((checkpoint / "config.json").read_text()), "model_type": "deepseek_v3",
+    })} if architecture == "kimi" else {}
+    if architecture == "kimi":
+        options["quantization_config"] = FineGrainedFP8Config(weight_block_size=(4, 4), dequantize=True)
+    base = auto.from_pretrained(checkpoint, use_safetensors=True, **options)
+    before = logits(base)
+    assert base.generation_config.suppress_tokens == [4]
+    if mode == "lora":
+        if architecture == "qwen":
+            keys = load_file(output / "adapter_model.safetensors").keys()
+            assert all(".language_model." in key for key in keys)
+            assert any("linear_attn" in key for key in keys) and any("self_attn" in key for key in keys)
+        assert any(tensor.abs().max() > 0 for key, tensor in load_file(output / "adapter_model.safetensors").items()
+                   if "lora_B" in key)
+        result_model = PeftModel.from_pretrained(base, output)
+    else:
+        result_model = auto.from_pretrained(output, use_safetensors=True)
+    assert result_model.generation_config.suppress_tokens == [4]
+    after = logits(result_model)
+    assert torch.isfinite(after).all()
+    assert not torch.allclose(before, after)
+    p_before = before.softmax(-1)[0, 0, 4].item()
+    p_after = after.softmax(-1)[0, 0, 4].item()
+    assert p_after > p_before, (architecture, p_before, p_after)
+    print(f"{architecture} {mode} target probability {p_before:.4f} -> {p_after:.4f}", flush=True)
+
+
+if __name__ == "__main__":
+    torch.set_num_threads(2)
+    with tempfile.TemporaryDirectory() as temporary:
+        root = Path(temporary)
+        for family, training_mode in [("llama", "lora"), ("llama", "full"), ("qwen", "lora"), ("qwen", "full"), ("kimi", "lora")]:
+            run(str(Path(sys.argv[1]).resolve()), root, family, training_mode, sys.argv[2] if len(sys.argv) > 2 else "cpu")

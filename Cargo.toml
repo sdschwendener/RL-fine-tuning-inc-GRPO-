@@ -3,4 +3,9 @@ name = "rust-grpo"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.85"
-description = "A CPU reference implementation of GRPO with full and LoRA fine-tuning"
+default-run = "rust-grpo"
+description = "GRPO training with full-weight and LoRA updates"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
