@@ -17,7 +17,7 @@ from transformers import (
 )
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "python"))
-from hf_worker import Worker
+from hf_worker import Worker, exact_kl
 
 
 def check(path, config):
@@ -30,6 +30,12 @@ def check(path, config):
         "kl_weight": 0.01, "gradient_checkpointing": False, "seed": 42, "dtype": "float32",
         "learning_rate": 0.005, "optimizer": "adamw", "lora_targets": ["all-linear"], "lora_rank": 2, "lora_alpha": 4,
     })
+    worker.answer_marker = "5"
+    assert worker.reward_text([5, 3, 5, 4]).strip() == "4"
+    assert worker.reward_text([4]) == ""
+    worker.answer_marker = worker.tokenizer.eos_token
+    assert worker.reward_text([3, 1, 4]) == "4"
+    worker.answer_marker = None
     sampled = worker.sample({"prompt": [3], "length": 3, "count": 2})
     assert len(sampled) == 2
     for complet in sampled:
@@ -67,3 +73,10 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as temporary:
         for model in models:
             check(Path(temporary) / model.model_type, model)
+
+    logs = torch.randn(5, 17).log_softmax(-1).requires_grad_()
+    anchor = torch.randn_like(logs).log_softmax(-1)
+    reference = (logs.exp() * (logs - anchor)).sum()
+    chunked = exact_kl(logs, anchor, chunk_size=13)
+    torch.testing.assert_close(chunked, reference)
+    torch.testing.assert_close(torch.autograd.grad(chunked, logs), torch.autograd.grad(reference, logs))

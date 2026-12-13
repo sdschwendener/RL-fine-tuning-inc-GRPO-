@@ -8,6 +8,7 @@ import re
 import os
 from pathlib import Path
 import shutil
+import subprocess
 import sys
 import tempfile
 import traceback
@@ -61,11 +62,18 @@ def base_revision(model_path, requested, resume_state):
         previous = resume_state["signature"]
         if previous["model"] == model_path and previous["revision"] == requested:
             revision = previous["commit"]
+            if re.fullmatch("[a-fA-F0-9]{40}", requested or "") and revision != requested.lower():
+                raise ValueError("checkpoint commit differs from the pinned revision")
     config_path = cached_file(model_path, "config.json", revision=revision)
     commit = extract_commit_hash(config_path, None)
     if commit is None:
         raise ValueError(f"could not resolve a snapshot commit for {model_path}")
     return commit
+
+
+def sha256(path):
+    with open(path, "rb") as file:
+        return hashlib.file_digest(file, "sha256").hexdigest()
 
 
 def gpu_layer_map(auto_class, config, dtype, limits):
@@ -104,6 +112,19 @@ def staged_directory(path):
             shutil.rmtree(staging)
 
 
+def exact_kl(logs, anchor, chunk_size=1 << 20):
+    """Recompute large KL intermediates in bounded chunks during backward."""
+    def contribution(policy, reference):
+        return (policy.exp() * (policy - reference.to(policy.device))).sum()
+
+    if logs.numel() <= chunk_size:
+        return contribution(logs, anchor)
+    return sum(
+        checkpoint(contribution, p, q, use_reentrant=False)
+        for p, q in zip(logs.flatten().split(chunk_size), anchor.flatten().split(chunk_size), strict=True)
+    )
+
+
 class PolicyScores(torch.nn.Module):
     """DDP must track the same differentiable forward that supplies the policy gradient."""
 
@@ -129,6 +150,7 @@ class Worker:
                 requested_device = f"cuda:{int(os.environ['LOCAL_RANK'])}"
         self.device = device_for(requested_device)
         self.mode = request["mode"]
+        self.answer_marker = request.get("answer_marker")
         self.use_kl = request["kl_weight"] > 0
         self.checkpointing = request["gradient_checkpointing"]
         self.reference = None
@@ -147,6 +169,10 @@ class Worker:
             dist.init_process_group(backend="nccl" if self.device.type == "cuda" else "gloo")
         self.rank = dist.get_rank() if self.world > 1 else 0
         bf16 = self.device.type == "cuda" and all(native_bf16(device) for device in devices)
+        if self.world > 1:
+            supported = torch.tensor(int(bf16), device=self.device)
+            dist.all_reduce(supported, op=dist.ReduceOp.MIN)
+            bf16 = bool(supported.item())
         dtype_name = request["dtype"]
         if dtype_name == "bfloat16" and self.device.type == "cuda" and not bf16:
             raise ValueError("bfloat16 requires native BF16 support on every selected GPU")
@@ -173,6 +199,33 @@ class Worker:
             versions = [revision]
             dist.broadcast_object_list(versions, src=0)
             revision = versions[0]
+        if request.get("checkpoint_dir") or request.get("resume_from"):
+            excluded = {"op", "steps", "output", "resume_from", "checkpoint_dir", "checkpoint_every", "merge_lora", "eval_dataset"}
+            self.signature = {k: v for k, v in request.items() if k not in excluded}
+            self.signature["dataset_sha256"] = sha256(request["dataset"])
+            if request.get("reward_program"):
+                program = shutil.which(request["reward_program"])
+                if not program:
+                    raise ValueError("reward_program executable not found")
+                self.signature["reward_sha256"] = sha256(program)
+            self.signature.update(world=self.world, resolved_dtype=dtype_name, device_type=self.device.type,
+                                  commit=revision)
+            base = Path(model_path)
+            if base.is_dir():
+                self.signature["local_metadata"] = {
+                    str(file.relative_to(base)): sha256(file)
+                    for pattern in ("*config.json", "tokenizer.json", "special_tokens_map.json", "added_tokens.json",
+                                    "vocab.*", "merges.txt", "*.model", "*.tiktoken", "*.py", "*.jinja", "chat_templates/*.jinja")
+                    for file in base.glob(pattern) if file.is_file()
+                }
+                self.signature["local_shards"] = {
+                    file.name: (file.stat().st_size, file.stat().st_mtime_ns)
+                    for file in base.glob("*.safetensors")
+                }
+            if resume_state is not None:
+                if resume_state["version"] != 1 or resume_state["signature"] != self.signature:
+                    raise ValueError("checkpoint job, dataset, or process topology differs from this run")
+
         common = {"revision": revision, "trust_remote_code": False}
         config = native_config(model_path, revision)
         if self.mode == "full" and getattr(config, "quantization_config", None) is not None:
@@ -183,6 +236,9 @@ class Worker:
         self.tokenizer = AutoTokenizer.from_pretrained(
             model_path, config=config, revision=revision, trust_remote_code=trust_tokenizer,
         )
+        self.chat_options = {}
+        if request.get("enable_thinking") is not None:
+            self.chat_options["enable_thinking"] = request["enable_thinking"]
         config_type = type(config)
         has_vision = getattr(config, "vision_config", None) is not None
         supports_image_text = config_type in AutoModelForImageTextToText._model_mapping
@@ -217,21 +273,15 @@ class Worker:
             from peft import LoraConfig, get_peft_model
 
             targets = request["lora_targets"]
-            if targets == ["all-linear"]:
-                if config.model_type in {"qwen3_5", "kimi_k25"}:
-                    targets = [name for name, module in self.model.named_modules()
-                               if name.startswith("model.language_model.") and isinstance(module, torch.nn.Linear)]
-                    if not targets:
-                        raise ValueError("no text decoder linear projections found")
-                else:
-                    targets = "all-linear"
+            text_only = config.model_type in {"qwen3_5", "kimi_k25"}
             self.model = get_peft_model(
                 self.model,
                 LoraConfig(
                     task_type="CAUSAL_LM",
                     r=request["lora_rank"],
                     lora_alpha=request["lora_alpha"],
-                    target_modules=targets,
+                    target_modules="all-linear" if targets == ["all-linear"] else targets,
+                    exclude_modules=r"(?!model\.language_model\.).*" if text_only else None,
                     bias="none",
                     revision=revision,
                 ),
@@ -267,21 +317,7 @@ class Worker:
             # Adapter initialization is shared, rollout streams are independent.
             torch.manual_seed((request["seed"] + self.rank) % (1 << 64))
         self.cuda_devices = sorted({p.device.index for p in self.model.parameters() if p.is_cuda})
-        completed = 0
-        if request.get("checkpoint_dir") or request.get("resume_from"):
-            excluded = {"op", "steps", "output", "resume_from", "checkpoint_dir", "checkpoint_every", "merge_lora", "eval_dataset"}
-            self.signature = {k: v for k, v in request.items() if k not in excluded}
-            with open(request["dataset"], "rb") as dataset:
-                self.signature["dataset_sha256"] = hashlib.file_digest(dataset, "sha256").hexdigest()
-            self.signature.update(world=self.world, resolved_dtype=dtype_name, device_type=self.device.type,
-                                  commit=revision)
-            if Path(model_path).is_dir():
-                self.signature["local_shards"] = {
-                    file.name: (file.stat().st_size, file.stat().st_mtime_ns)
-                    for file in Path(model_path).glob("*.safetensors")
-                }
-            if resume_state is not None:
-                completed = self.restore(resume_state)
+        completed = self.restore(resume_state) if resume_state is not None else 0
         eos = self.model.generation_config.eos_token_id
         if eos is None:
             eos = self.tokenizer.eos_token_id
@@ -304,7 +340,7 @@ class Worker:
     def encode(self, request):
         if request["messages"] is not None:
             prompt = self.tokenizer.apply_chat_template(
-                request["messages"], add_generation_prompt=True, tokenize=False
+                request["messages"], add_generation_prompt=True, tokenize=False, **self.chat_options
             )
             tokens = self.tokenizer.encode(prompt, add_special_tokens=False)
         else:
@@ -333,12 +369,39 @@ class Worker:
         logits = checkpoint(forward, ids, use_reentrant=False) if recompute else forward(ids)
         return logits.float().log_softmax(dim=-1)
 
+    def reward_text(self, tokens):
+        marker = self.answer_marker
+        if marker and marker in self.tokenizer.all_special_tokens:
+            # Split before decoding, which discards special tokens such as </think>.
+            boundary = self.tokenizer.convert_tokens_to_ids(marker)
+            start = max((i + 1 for i, token in enumerate(tokens) if token == boundary), default=len(tokens))
+            return self.tokenizer.decode(tokens[start:], skip_special_tokens=True)
+        text = self.tokenizer.decode(tokens, skip_special_tokens=True)
+        if not marker:
+            return text
+        _, found, answer = text.rpartition(marker)
+        return answer if found else ""
+
     @torch.no_grad()
     def sample(self, request):
         prompt = request["prompt"]
+        limit = getattr(self.model.config.get_text_config(), "max_position_embeddings", None)
+        if limit and len(prompt) + request["length"] > limit:
+            raise ValueError(f"prompt and generation budget exceed the model context of {limit} tokens")
         ids = torch.tensor([prompt], device=self.input_device)
         base = self.model.get_base_model() if self.mode == "lora" else self.model
         original = base.generation_config
+        selected = []
+        previous = None
+
+        def record(input_ids, scores):
+            # The next call reveals the token sampled from the previous distribution.
+            nonlocal previous
+            if previous is not None:
+                selected.append(previous.log_softmax(-1).gather(1, input_ids[:, -1:]))
+            previous = scores
+            return scores
+
         # Transformers fills unset sampling settings from the checkpoint config.
         # Score and sample the same policy, independent of its inference defaults.
         base.generation_config = GenerationConfig()
@@ -346,6 +409,7 @@ class Worker:
             generated = self.model.generate(
                 input_ids=ids,
                 attention_mask=torch.ones_like(ids),
+                logits_processor=[record],
                 generation_config=GenerationConfig(
                     do_sample=True,
                     top_k=0,
@@ -355,27 +419,20 @@ class Worker:
                     pad_token_id=self.pad,
                     max_new_tokens=request["length"],
                     num_return_sequences=request["count"],
-                    return_dict_in_generate=True,
-                    output_scores=True,
                 ),
             )
         finally:
             base.generation_config = original
-        # The sampler's scores preserve the actual behavior distribution.
-        # They are kept only for the requested rollout microbatch.
-        samples = generated.sequences[:, len(prompt):]
-        selected = torch.stack([
-            score.float().log_softmax(-1).gather(1, token.to(score.device).unsqueeze(1)).squeeze(1)
-            for score, token in zip(generated.scores, samples.T)
-        ], dim=1).tolist()
+        samples = generated[:, len(prompt):]
+        record(generated, None)
         rollouts = []
-        for completion, old in zip(samples.tolist(), selected):
+        for completion, old in zip(samples.tolist(), torch.cat(selected, dim=1).tolist()):
             end = next((i + 1 for i, token in enumerate(completion) if token in self.eos), len(completion))
             completion = completion[:end]
             rollouts.append({
                 "tokens": completion,
                 "old": old[:end],
-                "text": self.tokenizer.decode(completion, skip_special_tokens=True),
+                "text": self.reward_text(completion),
             })
         return rollouts
 
@@ -397,7 +454,7 @@ class Worker:
         logs = self.scorer(tokens, start)
         ids = torch.tensor(completion, device=logs.device).unsqueeze(-1)
         selected = logs.gather(-1, ids).squeeze(-1)
-        kl = None if anchor is None else (logs.exp() * (logs - anchor.to(logs.device))).sum()
+        kl = None if anchor is None else exact_kl(logs, anchor)
         self.pending = (selected, kl)
         return selected.detach().tolist()
 
@@ -405,17 +462,22 @@ class Worker:
         if self.pending is None:
             raise ValueError("score is required before backward")
         selected, kl = self.pending
+        kl_value = 0.0 if kl is None else kl.item()
         gradient = torch.tensor(request["gradient"], dtype=selected.dtype, device=selected.device)
         loss = (selected * gradient).sum()
         if kl is not None:
             loss = loss + request["kl_scale"] * kl
         loss.backward()
         self.pending = None
+        return kl_value
 
-    def step(self, _request):
+    def step(self, request):
         if self.pending is not None:
             raise ValueError("backward is required before the optimizer step")
         norm = torch.nn.utils.clip_grad_norm_(self.trainable, 1.0, error_if_nonfinite=True)
+        if "learning_rate" in request:
+            for group in self.optimizer.param_groups:
+                group["lr"] = request["learning_rate"]
         self.optimizer.step()
         self.optimizer.zero_grad(set_to_none=True)
         return float(norm)
@@ -426,6 +488,13 @@ class Worker:
             for device in self.cuda_devices:
                 torch.cuda.default_generators[device].manual_seed(request["seed"])
             return self.sample(request)
+
+    def reward(self, request):
+        result = subprocess.run(
+            [request["program"]], input=json.dumps(request["payload"]).encode(),
+            stdout=subprocess.PIPE, check=True, timeout=request["reward_timeout_seconds"],
+        )
+        return json.loads(result.stdout)
 
     def rank_means(self, request):
         # DDP averages gradients. Dividing each contribution by the mean
@@ -467,8 +536,6 @@ class Worker:
         self._publish(request["path"], write)
 
     def restore(self, state):
-        if state["version"] != 1 or state["signature"] != self.signature:
-            raise ValueError("checkpoint job, dataset, or process topology differs from this run")
         names = [name for name, param in self.model.named_parameters() if param.requires_grad]
         if names != state["names"]:
             raise ValueError("checkpoint trainable parameter layout differs from the loaded model")
@@ -483,9 +550,13 @@ class Worker:
         return state["completed"]
 
     def save(self, request):
+        # All ranks evaluate the same exported policy after saving.
+        if request["merge"]:
+            self.model = self.model.merge_and_unload(safe_merge=True)
+            self.mode = "full"
+
         def write(staging):
-            model = self.model.merge_and_unload(safe_merge=True) if request["merge"] else self.model
-            model.save_pretrained(staging)
+            self.model.save_pretrained(staging)
             self.tokenizer.save_pretrained(staging)
         self._publish(request["path"], write)
 
@@ -494,7 +565,7 @@ def main():
     worker = Worker()
     operations = {
         name: getattr(worker, name)
-        for name in ("load", "encode", "sample", "score", "backward", "step", "save", "checkpoint", "rank_means", "eval_sample")
+        for name in ("load", "encode", "sample", "score", "backward", "step", "save", "checkpoint", "rank_means", "eval_sample", "reward")
     }
     # Keep third-party progress output out of the JSON response stream.
     # Native backends such as Gloo write directly to fd 1.

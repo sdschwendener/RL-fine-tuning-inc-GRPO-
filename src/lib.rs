@@ -284,18 +284,25 @@ impl Trainer {
 
 /// Standardizes finite rewards within a single prompt group.
 pub fn group_advantages(scores: &[f64]) -> Vec<f64> {
-    let scale = scores.iter().map(|score| score.abs()).fold(0.0, f64::max);
-    if scale == 0.0 || scores.iter().all(|score| *score == scores[0]) {
+    let min = scores.iter().copied().fold(f64::INFINITY, f64::min);
+    let max = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    if min >= max {
         return vec![0.0; scores.len()];
     }
-    let mean = scores.iter().map(|score| score / scale).sum::<f64>() / scores.len() as f64;
-    let centered: Vec<_> = scores.iter().map(|score| score / scale - mean).collect();
+    // Scale the spread so large offsets and extreme finite scores are both safe.
+    let midpoint = min.midpoint(max);
+    let scale = (max - midpoint).max(midpoint - min);
+    let mut centered: Vec<_> = scores
+        .iter()
+        .map(|score| (score - midpoint) / scale)
+        .collect();
+    let mean = centered.iter().sum::<f64>() / scores.len() as f64;
+    for value in &mut centered {
+        *value -= mean;
+    }
     let std =
         (centered.iter().map(|value| value * value).sum::<f64>() / scores.len() as f64).sqrt();
-    centered
-        .into_iter()
-        .map(|value| value / std.max(1e-8))
-        .collect()
+    centered.into_iter().map(|value| value / std).collect()
 }
 
 /// Derivative of the clipped policy objective with respect to the selected token's
@@ -342,9 +349,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn equal_rewards_have_zero_advantage() {
+    fn advantages_depend_on_reward_spread() {
         assert_eq!(group_advantages(&[0.1; 7]), vec![0.0; 7]);
         assert_eq!(group_advantages(&[-1.0, 1.0]), vec![-1.0, 1.0]);
+        assert_eq!(group_advantages(&[1e12, 1e12 + 2.0]), vec![-1.0, 1.0]);
+        assert_eq!(group_advantages(&[-f64::MAX, f64::MAX]), vec![-1.0, 1.0]);
     }
 
     #[test]

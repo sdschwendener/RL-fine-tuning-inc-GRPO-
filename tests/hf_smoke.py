@@ -164,9 +164,34 @@ def run(binary, root, architecture, mode, device="cpu"):
     print(f"{architecture} {mode} target probability {p_before:.4f} -> {p_after:.4f}", flush=True)
 
 
+def check_final_eval_failure(binary, root):
+    output = root / "merged"
+    scorer = root / "reward"
+    scorer.write_text(f"""#!{sys.executable}
+import json, os, sys, time
+if os.path.exists({str(output)!r}):
+    time.sleep(15)
+print(json.dumps([0] * len(json.load(sys.stdin)["completions"])))
+""")
+    scorer.chmod(0o700)
+    job = root / "job.json"
+    dataset = str(root / "prompts.jsonl")
+    job.write_text(json.dumps({
+        "model": str(root / "qwen"), "output": str(output), "device": "cpu",
+        "dataset": dataset, "eval_dataset": dataset, "steps": 1, "max_new_tokens": 1,
+        "reward_program": str(scorer), "reward_timeout_seconds": 1, "merge_lora": True,
+    }))
+    result = subprocess.run([binary, "train", str(job)], text=True, capture_output=True,
+                            env={**os.environ, "GRPO_PYTHON": sys.executable}, timeout=60)
+    assert result.returncode and "timed out" in result.stderr, result.stderr
+    assert "tied_fraction 1.000" in result.stdout
+    assert load_file(output / "model.safetensors")
+
+
 if __name__ == "__main__":
     torch.set_num_threads(2)
     with tempfile.TemporaryDirectory() as temporary:
         root = Path(temporary)
         for family, training_mode in [("llama", "lora"), ("llama", "full"), ("qwen", "lora"), ("qwen", "full"), ("kimi", "lora")]:
             run(str(Path(sys.argv[1]).resolve()), root, family, training_mode, sys.argv[2] if len(sys.argv) > 2 else "cpu")
+        check_final_eval_failure(sys.argv[1], root)

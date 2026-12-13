@@ -5,7 +5,9 @@ use serde_json::{json, Value};
 use std::error::Error;
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc;
+use std::time::Duration;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
@@ -21,6 +23,8 @@ struct Job {
     reference_device: Option<String>,
     gpu_memory_gib: Vec<u32>,
     trust_tokenizer_code: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    enable_thinking: Option<bool>,
     dtype: String,
     group_size: usize,
     rollout_batch_size: usize,
@@ -29,6 +33,8 @@ struct Job {
     steps: usize,
     epochs: usize,
     learning_rate: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    warmup_steps: Option<usize>,
     optimizer: String,
     clip: f64,
     kl_weight: f64,
@@ -39,6 +45,12 @@ struct Job {
     gradient_checkpointing: bool,
     merge_lora: bool,
     reward_program: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    answer_marker: Option<String>,
+    #[serde(skip_serializing)]
+    worker_timeout_seconds: u64,
+    #[serde(skip_serializing)]
+    reward_timeout_seconds: u64,
     eval_dataset: Option<String>,
     resume_from: Option<String>,
     checkpoint_dir: Option<String>,
@@ -57,6 +69,7 @@ impl Default for Job {
             reference_device: None,
             gpu_memory_gib: Vec::new(),
             trust_tokenizer_code: false,
+            enable_thinking: None,
             dtype: "auto".into(),
             group_size: 4,
             rollout_batch_size: 1,
@@ -65,6 +78,7 @@ impl Default for Job {
             steps: 10,
             epochs: 2,
             learning_rate: 1e-4,
+            warmup_steps: None,
             optimizer: "adamw".into(),
             clip: 0.2,
             kl_weight: 0.01,
@@ -75,6 +89,9 @@ impl Default for Job {
             gradient_checkpointing: false,
             merge_lora: false,
             reward_program: None,
+            answer_marker: None,
+            worker_timeout_seconds: 3600,
+            reward_timeout_seconds: 300,
             eval_dataset: None,
             resume_from: None,
             checkpoint_dir: None,
@@ -88,8 +105,20 @@ impl Job {
         if self.model.is_empty() || self.dataset.is_empty() || self.output.is_empty() {
             return Err("model, dataset, and output are required".into());
         }
+        if let Some(marker) = &self.answer_marker {
+            if marker.trim().is_empty() || self.reward_program.is_some() {
+                return Err(
+                    "answer_marker must be nonempty and requires the built-in reward".into(),
+                );
+            }
+        }
         if self.checkpoint_dir.is_some() != (self.checkpoint_every > 0) {
             return Err("set checkpoint_dir and a positive checkpoint_every together".into());
+        }
+        if let Some(dir) = &self.checkpoint_dir {
+            if std::path::absolute(dir)?.starts_with(std::path::absolute(&self.output)?) {
+                return Err("checkpoint_dir must be outside the final output directory".into());
+            }
         }
         if Path::new(&self.output).exists() {
             return Err("output must be a new directory".into());
@@ -103,6 +132,8 @@ impl Job {
             || self.max_context <= self.max_new_tokens
             || self.steps == 0
             || self.epochs == 0
+            || self.worker_timeout_seconds == 0
+            || self.reward_timeout_seconds == 0
             || !self.learning_rate.is_finite()
             || self.learning_rate <= 0.0
             || !(0.0..1.0).contains(&self.clip)
@@ -141,12 +172,13 @@ struct Rollout {
 
 struct Backend {
     child: Child,
-    input: ChildStdin,
-    output: BufReader<ChildStdout>,
+    input: mpsc::Sender<String>,
+    output: mpsc::Receiver<std::io::Result<String>>,
+    timeout: Duration,
 }
 
 impl Backend {
-    fn spawn() -> Result<Self> {
+    fn spawn(timeout_seconds: u64) -> Result<Self> {
         let python = std::env::var_os("GRPO_PYTHON").unwrap_or_else(|| "python3".into());
         let worker = std::env::var_os("GRPO_WORKER").unwrap_or_else(|| {
             Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -158,23 +190,48 @@ impl Backend {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()?;
-        let input = child.stdin.take().ok_or("worker stdin unavailable")?;
-        let output = BufReader::new(child.stdout.take().ok_or("worker stdout unavailable")?);
+        let mut stdin = child.stdin.take().ok_or("worker stdin unavailable")?;
+        let stdout = child.stdout.take().ok_or("worker stdout unavailable")?;
+        let (input, requests) = mpsc::channel::<String>();
+        let (responses, output) = mpsc::channel();
+        // Keep both pipe writes and reads inside the request deadline.
+        std::thread::spawn(move || {
+            let mut lines = BufReader::new(stdout).lines();
+            for request in requests {
+                if writeln!(stdin, "{request}").is_err() {
+                    break;
+                }
+                let Some(line) = lines.next() else { break };
+                if responses.send(line).is_err() {
+                    break;
+                }
+            }
+        });
         Ok(Self {
             child,
             input,
             output,
+            timeout: Duration::from_secs(timeout_seconds),
         })
     }
 
     fn call<T: DeserializeOwned>(&mut self, request: Value) -> Result<T> {
-        serde_json::to_writer(&mut self.input, &request)?;
-        writeln!(self.input)?;
-        self.input.flush()?;
-        let mut line = String::new();
-        if self.output.read_line(&mut line)? == 0 {
-            return Err("Hugging Face worker closed its response stream".into());
-        }
+        let timeout = request["reward_timeout_seconds"]
+            .as_u64()
+            .map(|seconds| Duration::from_secs(seconds.saturating_add(5)))
+            .unwrap_or(self.timeout);
+        self.input.send(request.to_string())?;
+        let line = self
+            .output
+            .recv_timeout(timeout)
+            .map_err(|error| match error {
+                mpsc::RecvTimeoutError::Timeout => {
+                    format!("worker timed out during {}", request["op"])
+                }
+                mpsc::RecvTimeoutError::Disconnected => {
+                    "Hugging Face worker closed its response stream".into()
+                }
+            })??;
         let response: Value = serde_json::from_str(&line)?;
         if let Some(error) = response.get("error").and_then(Value::as_str) {
             return Err(format!("Hugging Face worker: {error}").into());
@@ -195,33 +252,26 @@ impl Drop for Backend {
     }
 }
 
-fn rewards(job: &Job, row: &Example, rollouts: &[Rollout]) -> Result<Vec<f64>> {
+fn rewards(
+    job: &Job,
+    row: &Example,
+    rollouts: &[Rollout],
+    backend: &mut Backend,
+) -> Result<Vec<f64>> {
     let Some(program) = &job.reward_program else {
         return Ok(rollouts
             .iter()
             .map(|rollout| f64::from(rollout.text.trim() == row.answer.trim()))
             .collect());
     };
-    let mut child = Command::new(program)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()?;
-    let mut input = child
-        .stdin
-        .take()
-        .ok_or("reward program stdin unavailable")?;
     let request = json!({
         "prompt": row.prompt, "messages": row.messages, "answer": row.answer,
         "completions": rollouts.iter().map(|rollout| &rollout.text).collect::<Vec<_>>()
     });
-    let sent = serde_json::to_writer(&mut input, &request);
-    drop(input);
-    let output = child.wait_with_output()?;
-    sent?;
-    if !output.status.success() {
-        return Err(format!("reward program exited with {}", output.status).into());
-    }
-    let scores: Vec<f64> = serde_json::from_slice(&output.stdout)?;
+    let scores: Vec<f64> = backend.call(json!({
+        "op": "reward", "program": program, "reward_timeout_seconds": job.reward_timeout_seconds,
+        "payload": request
+    }))?;
     if scores.len() != rollouts.len() || scores.iter().any(|score| !score.is_finite()) {
         return Err("reward program must return one finite number per completion".into());
     }
@@ -306,7 +356,7 @@ fn evaluate(
             .seed
             .wrapping_add((i as u64).wrapping_mul(job.group_size as u64));
         let (_, rollouts) = sample_group(job, row, backend, Some(seed))?;
-        total += rewards(job, row, &rollouts)?.iter().sum::<f64>();
+        total += rewards(job, row, &rollouts, backend)?.iter().sum::<f64>();
         count += rollouts.len();
     }
     let (count_mean, total_mean): (f64, f64) = if world > 1 {
@@ -329,7 +379,7 @@ fn train(path: &str) -> Result<()> {
     job.validate()?;
     let examples = load_examples(&job.dataset)?;
     let evaluation = job.eval_dataset.as_deref().map(load_examples).transpose()?;
-    let mut backend = Backend::spawn()?;
+    let mut backend = Backend::spawn(job.worker_timeout_seconds)?;
     let mut request = serde_json::to_value(&job)?;
     request["op"] = json!("load");
     let info: Value = backend.call(request)?;
@@ -342,7 +392,7 @@ fn train(path: &str) -> Result<()> {
     if rank == 0 {
         println!("backend {info}");
     }
-    if let Some(rows) = &evaluation {
+    if let Some(rows) = evaluation.as_ref().filter(|_| start < job.steps) {
         evaluate(&job, rows, &mut backend, start, rank, world)?;
     }
     for step in start..job.steps {
@@ -352,17 +402,27 @@ fn train(path: &str) -> Result<()> {
             .ok_or("prompt index overflow")?;
         let row = &examples[example % examples.len()];
         let (prompt, rollouts) = sample_group(&job, row, &mut backend, None)?;
-        let rewards = rewards(&job, row, &rollouts)?;
+        let rewards = rewards(&job, row, &rollouts, &mut backend)?;
         let advantages = group_advantages(&rewards);
         let local_tokens = rollouts.iter().map(|r| r.tokens.len()).sum::<usize>();
         let local_reward = rewards.iter().sum::<f64>() / rewards.len() as f64;
-        let (tokens, mean_reward): (f64, f64) = if world == 1 {
-            (local_tokens as f64, local_reward)
+        let tied = f64::from(advantages.iter().all(|&a| a == 0.0));
+        let local = [local_tokens as f64, local_reward, tied];
+        let [tokens, mean_reward, tied_fraction] = if world == 1 {
+            local
         } else {
-            backend.call(json!({"op": "rank_means", "values": [local_tokens, local_reward]}))?
+            backend.call(json!({"op": "rank_means", "values": local}))?
         };
+        let warmup = job.warmup_steps.unwrap_or(0);
+        let lr = job.learning_rate * ((step + 1) as f64 / warmup.max(step + 1) as f64);
         let mut max_gradient = 0.0_f64;
+        let mut kl_sum = 0.0;
+        let mut clipped = 0.0;
         for _ in 0..job.epochs {
+            // Adam momentum can move weights even with a zero gradient.
+            if tied_fraction == 1.0 && job.kl_weight == 0.0 {
+                break;
+            }
             for (rollout, advantage) in rollouts.iter().zip(&advantages) {
                 let current: Vec<f64> = backend.call(json!({
                     "op": "score", "prompt": prompt, "completion": rollout.tokens
@@ -375,22 +435,31 @@ fn train(path: &str) -> Result<()> {
                     .iter()
                     .zip(&rollout.old)
                     .map(|(&now, &old)| {
+                        clipped += f64::from((now - old).exp_m1().abs() > job.clip);
                         -clipped_policy_gradient(now, old, *advantage, job.clip) / tokens
                     })
                     .collect();
                 if gradient.iter().any(|value| !value.is_finite()) {
                     return Err("importance sampling produced a non-finite gradient".into());
                 }
-                let _: () = backend.call(json!({
+                kl_sum += backend.call::<f64>(json!({
                     "op": "backward", "gradient": gradient, "kl_scale": job.kl_weight / tokens
                 }))?;
             }
-            let gradient_norm: f64 = backend.call(json!({"op": "step"}))?;
+            let gradient_norm: f64 = backend.call(json!({"op": "step", "learning_rate": lr}))?;
             max_gradient = max_gradient.max(gradient_norm);
         }
+        let observations = tokens * job.epochs as f64;
+        let local = [kl_sum / observations, clipped / observations];
+        let [kl, clip_fraction] = if world == 1 {
+            local
+        } else {
+            backend.call(json!({"op": "rank_means", "values": local}))?
+        };
         if rank == 0 {
             println!(
-                "step {} reward {:.3} gradient_norm {:.6}",
+                "step {} reward {:.3} tied_fraction {tied_fraction:.3} lr {lr:.6e} \
+                 kl {kl:.6} clip_fraction {clip_fraction:.3} gradient_norm {:.6}",
                 step + 1,
                 mean_reward,
                 max_gradient
@@ -405,16 +474,16 @@ fn train(path: &str) -> Result<()> {
             }
         }
     }
-    if let Some(rows) = evaluation.filter(|_| start < job.steps) {
+    let _: () = backend.call(json!({"op": "save", "path": job.output, "merge": job.merge_lora}))?;
+    if rank == 0 {
+        println!("saved {}", job.output);
+    }
+    if let Some(rows) = evaluation {
         evaluate(&job, &rows, &mut backend, job.steps, rank, world)?;
     }
-    let _: () = backend.call(json!({"op": "save", "path": job.output, "merge": job.merge_lora}))?;
     let _: () = backend.call(json!({"op": "close"}))?;
     if !backend.child.wait()?.success() {
         return Err("training worker failed during shutdown".into());
-    }
-    if rank == 0 {
-        println!("saved {}", job.output);
     }
     Ok(())
 }

@@ -66,6 +66,8 @@ def run_case(root, binary, family, mode, ranks):
                max_new_tokens=2, steps=2, epochs=2, learning_rate=0.01,
                optimizer="adafactor" if mode == "full" else "adamw",
                lora_rank=2, lora_alpha=4, gradient_checkpointing=True)
+    if family == "kimi":
+        job["warmup_steps"] = 2
     command = [str(binary), "train", str(job_path)]
     if ranks > 1:
         command = [sys.executable, "-m", "torch.distributed.run", "--standalone",
@@ -81,6 +83,10 @@ def run_case(root, binary, family, mode, ranks):
     step_one = root / "checkpoints" / "step-1"
     saved = torch.load(step_one / "training.pt", weights_only=True, map_location="cpu")
     assert saved["completed"] == 1 and saved["optimizer"]["state"]
+    if family == "kimi":
+        assert saved["optimizer"]["param_groups"][0]["lr"] == job["learning_rate"] / 2
+        final = torch.load(root / "checkpoints/step-2/training.pt", weights_only=True, map_location="cpu")
+        assert final["optimizer"]["param_groups"][0]["lr"] == job["learning_rate"]
     assert len(saved["rng"]) == ranks
     if family == "qwen" and ranks == 2:
         check_global_update(job, saved)
@@ -106,8 +112,9 @@ def run_case(root, binary, family, mode, ranks):
     for key in expected:
         torch.testing.assert_close(actual[key], expected[key], rtol=0, atol=0)
     print(f"{family} {mode}, world size {ranks}: {len(expected)} tensors identical after resume", flush=True)
-    if family == "kimi":
-        dataset.write_text(dataset.read_text().replace('"answer":"r"', '"answer":"w"'))
+    if family in {"kimi", "llama"}:
+        changed = dataset if family == "kimi" else base / "chat_template.jinja"
+        changed.write_text(changed.read_text() + "\n")
         job["output"] = str(root / "invalid")
         job_path.write_text(json.dumps(job))
         invalid = subprocess.run(command, env=env, capture_output=True, text=True)

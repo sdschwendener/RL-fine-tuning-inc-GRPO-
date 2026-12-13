@@ -91,12 +91,28 @@ remote model, set `revision` to the intended revision for repeatable runs.
 cargo run --locked --release --bin grpo-hf -- train job.json
 ```
 
-The default reward is a whitespace-trimmed exact match. For other tasks, set
+The default reward is a whitespace-trimmed exact match. For reasoning models,
+set `"answer_marker": "Final answer:"` or `"answer_marker": "</think>"` to
+compare only the text after the last marker. A missing marker scores zero.
+Training still uses every generated token. For a custom reward, omit the marker and set
 `reward_program` to an executable you trust. It receives a JSON object on
 standard input with `prompt`, `messages`, `answer`, and `completions`. It must
 write a JSON array of finite scores in completion order to standard output.
-The driver reports each group's mean reward and gradient norm. A group where
-every completion earns the same reward has zero policy advantage.
+For chat templates that support it, set `"enable_thinking": false` to request
+direct answers. Omit it to keep the template default. Alongside mean reward
+and gradient norm, `tied_fraction` reports the fraction of prompt groups with
+identical rewards. If every rank has a tied group and KL is disabled, the
+trainer skips the optimizer update to avoid movement from prior momentum.
+
+Set `warmup_steps` to ramp the learning rate linearly from the first rollout
+step to the configured rate, then hold it constant. The default is no warmup.
+Logs include the scheduled rate, mean KL per generated token (zero when
+disabled), and fraction of token probability ratios outside the clipping range.
+These last two metrics cover all ranks and optimization epochs.
+
+Worker calls time out after `worker_timeout_seconds` (default 3600). External
+scoring has a separate `reward_timeout_seconds` budget (default 300). Increase
+these for slow model loads or expensive scorers.
 
 LoRA mode saves a PEFT adapter and tokenizer. Set `merge_lora` to `true` to
 save the merged SafeTensors model instead. Full mode saves the model and
@@ -132,8 +148,10 @@ Checkpoints appear atomically after writing finishes.
 To continue, set `resume_from` to a step directory and `steps` to the desired
 total. Use the same base weights, training dataset, hyperparameters, reward
 program and process topology. Hub jobs pin the resolved base commit across
-ranks and reuse that commit when resuming. Local jobs check the shard names,
-sizes and modification times. Select a new final `output` if the previous run
+ranks and reuse that commit when resuming. Local jobs check shard names, sizes
+and modification times. Resume also verifies hashes of local model and tokenizer
+metadata, chat templates and the reward executable. Older checkpoints missing
+required hashes cannot resume. Select a new final `output` if the previous run
 already exported weights. When branching from an earlier step, use a fresh
 checkpoint directory to avoid colliding with an existing step. The KL reference
 continues to use the original base. Exact replay also depends on deterministic
@@ -158,6 +176,8 @@ Set `eval_dataset` to a separate JSONL file with the training dataset schema
 to report mean held-out reward at the starting and final steps. Evaluation
 uses the configured reward function and repeats the same sampling seeds at
 both measurements. Its samples leave the training RNG state untouched.
+The trainer saves the model before final evaluation. If scoring fails, the job
+reports an error and keeps the saved output.
 
 ```sh
 "$GRPO_PYTHON" tests/hf_resume.py target/debug/grpo-hf
@@ -206,6 +226,10 @@ the corresponding visible device. Size the budgets for the checkpoint and
 leave space for activations, gradient buffers, and the optimizer. Full mode
 also needs space for the reference copy when KL is enabled. The planner keeps
 decoder blocks together and fails if the weights exceed the GPU budgets.
+The sampler retains one step of vocabulary scores. Exact KL recomputes large
+intermediate tensors in chunks during backpropagation. The policy and reference
+log probabilities still take space proportional to completion length and vocabulary size.
+The prompt plus `max_new_tokens` must fit the model's declared position limit.
 
 The offline smoke test trains LoRA with reduced-size sharded checkpoints.
 The Qwen fixture keeps the hybrid attention pattern and vision wrapper. The
