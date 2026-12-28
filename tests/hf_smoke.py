@@ -128,8 +128,8 @@ def run(binary, root, architecture, mode, device="cpu"):
         text=True, stdout=subprocess.PIPE, check=True,
     )
     print(result.stdout, end="")
-    norms = [float(line.rsplit(" ", 1)[1]) for line in result.stdout.splitlines() if line.startswith("step ")]
-    assert len(norms) == 3 and any(norm > 0 for norm in norms), norms
+    steps = [line for line in result.stdout.splitlines() if line.startswith("step ")]
+    assert len(steps) == 3 and any("gradient_norm" in line for line in steps), steps
     backend = json.loads(next(line[8:] for line in result.stdout.splitlines() if line.startswith("backend ")))
     expected_device = torch.device(device)
     assert all(torch.device(used).type == expected_device.type and
@@ -164,6 +164,60 @@ def run(binary, root, architecture, mode, device="cpu"):
     print(f"{architecture} {mode} target probability {p_before:.4f} -> {p_after:.4f}", flush=True)
 
 
+def check_tied_groups(binary, root):
+    """Tied rewards must leave the weights alone, even once Adam has momentum."""
+    scorer, calls = root / "tied_reward", root / "calls"
+    scorer.write_text(f"""#!{sys.executable}
+import json, sys
+count = len(json.load(sys.stdin)["completions"])
+with open({str(calls)!r}, "a+") as log:
+    log.seek(0)
+    first = not log.read()
+    log.write("x")
+print(json.dumps([float(first and i == 0) for i in range(count)]))
+""")
+    scorer.chmod(0o700)
+    job, checkpoints = root / "job.json", root / "tied-checkpoints"
+    job.write_text(json.dumps({
+        "model": str(root / "llama"), "dataset": str(root / "prompts.jsonl"), "output": str(root / "tied"),
+        "device": "cpu", "steps": 3, "max_new_tokens": 2, "learning_rate": 0.005, "kl_weight": 0.01,
+        "reward_program": str(scorer), "checkpoint_dir": str(checkpoints), "checkpoint_every": 1,
+    }))
+    result = subprocess.run([binary, "train", str(job)], text=True, stdout=subprocess.PIPE, check=True,
+                            env={**os.environ, "GRPO_PYTHON": sys.executable})
+    steps = [line for line in result.stdout.splitlines() if line.startswith("step ")]
+    assert "gradient_norm" in steps[0] and all(line.endswith("update skipped") for line in steps[1:]), steps
+
+    def adapter(step):
+        output = root / f"tied-{step}"
+        # Resuming at the requested total trains nothing and exports the checkpoint.
+        job.write_text(json.dumps({**json.loads(job.read_text()), "steps": step, "output": str(output),
+                                   "resume_from": str(checkpoints / f"step-{step}")}))
+        subprocess.run([binary, "train", str(job)], stdout=subprocess.DEVNULL, check=True,
+                       env={**os.environ, "GRPO_PYTHON": sys.executable})
+        return load_file(output / "adapter_model.safetensors")
+
+    after_signal, after_ties = adapter(1), adapter(3)
+    assert any(tensor.abs().max() > 0 for name, tensor in after_signal.items() if "lora_B" in name)
+    assert all(torch.equal(tensor, after_ties[name]) for name, tensor in after_signal.items())
+    print("tied groups left the weights unchanged", flush=True)
+
+
+def check_alternate_answers(binary, root):
+    dataset, job = root / "alternates.jsonl", root / "job.json"
+    # The model cannot write "7", so any reward comes from the alternates.
+    dataset.write_text(json.dumps({"prompt": "p", "answer": "7", "alternate_answers": ["r", "b", "g", "w", "p"]}) + "\n")
+    job.write_text(json.dumps({
+        "model": str(root / "llama"), "dataset": str(dataset), "eval_dataset": str(dataset),
+        "output": str(root / "alternates"), "device": "cpu", "steps": 1, "group_size": 24, "max_new_tokens": 1,
+    }))
+    result = subprocess.run([binary, "train", str(job)], text=True, stdout=subprocess.PIPE, check=True,
+                            env={**os.environ, "GRPO_PYTHON": sys.executable})
+    scores = [float(line.rsplit(" ", 1)[1]) for line in result.stdout.splitlines() if line.startswith("evaluation ")]
+    assert len(scores) == 2 and min(scores) > 0, result.stdout
+    print("alternate answers earned reward", flush=True)
+
+
 def check_final_eval_failure(binary, root):
     output = root / "merged"
     scorer = root / "reward"
@@ -195,3 +249,5 @@ if __name__ == "__main__":
         for family, training_mode in [("llama", "lora"), ("llama", "full"), ("qwen", "lora"), ("qwen", "full"), ("kimi", "lora")]:
             run(str(Path(sys.argv[1]).resolve()), root, family, training_mode, sys.argv[2] if len(sys.argv) > 2 else "cpu")
         check_final_eval_failure(sys.argv[1], root)
+        check_tied_groups(sys.argv[1], root)
+        check_alternate_answers(sys.argv[1], root)
