@@ -96,6 +96,7 @@ and use prompts of varied difficulty.
 | Score just the final answer | Set `answer_marker` to a delimiter such as `</think>`. A missing marker scores zero. |
 | Use custom scoring | Set `reward_program` to a trusted executable. It reads the example and `completions` as JSON on stdin and returns one score per completion as a JSON array. |
 | Measure improvement | Set `eval_dataset` to a separate JSONL file to compare held-out rewards before and after training. |
+| Find prompts that are too easy or too hard | Set `eval_rewards` to a file for the mean reward of each evaluation prompt. With `"steps": 0`, the engine evaluates without training. |
 | Resume training | Set `checkpoint_dir` and `checkpoint_every`. Later, point `resume_from` at a step directory and set `steps` to the desired total. |
 
 ## Compatibility
