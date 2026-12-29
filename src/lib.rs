@@ -1,4 +1,5 @@
 //! Group Relative Policy Optimization for a small causal language model.
+pub mod math;
 mod model;
 
 use model::Model;

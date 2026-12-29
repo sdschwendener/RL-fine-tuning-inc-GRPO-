@@ -241,6 +241,26 @@ print(json.dumps([float(i < count * float(row["answer"])) for i in range(count)]
     print("each prompt's pass rate was reported without training", flush=True)
 
 
+def check_adapter(binary, root):
+    """An adapter loaded with `adapter` scores exactly as it did when trained."""
+    dataset = root / "prompts.jsonl"
+    common = {"model": str(root / "llama"), "dataset": str(dataset), "eval_dataset": str(dataset), "device": "cpu",
+              "group_size": 24, "max_new_tokens": 1, "seed": 7}
+
+    def evaluate(name, **job):
+        path = root / f"{name}.json"
+        path.write_text(json.dumps({**common, "output": str(root / name), **job}))
+        out = subprocess.run([binary, "train", str(path)], text=True, stdout=subprocess.PIPE, check=True,
+                             env={**os.environ, "GRPO_PYTHON": sys.executable}).stdout
+        return [line.split("mean_reward ")[1] for line in out.splitlines() if line.startswith("evaluation step")]
+
+    base, trained = evaluate("adapter-train", steps=8, epochs=8, learning_rate=0.2)
+    assert base != trained, (base, trained)
+    assert evaluate("adapter-eval", steps=0, adapter=str(root / "adapter-train")) == [trained]
+    assert evaluate("base-eval", steps=0) == [base]
+    print(f"a saved adapter scored {trained} again, against {base} for the base model", flush=True)
+
+
 def check_final_eval_failure(binary, root):
     output = root / "merged"
     scorer = root / "reward"
@@ -275,3 +295,4 @@ if __name__ == "__main__":
         check_tied_groups(sys.argv[1], root)
         check_alternate_answers(sys.argv[1], root)
         check_prompt_scores(sys.argv[1], root)
+        check_adapter(sys.argv[1], root)
