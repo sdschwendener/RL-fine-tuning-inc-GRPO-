@@ -297,6 +297,15 @@ class Worker:
             self.reference = auto_class.from_pretrained(
                 model_path, device_map=reference_placement, **arguments
             ).eval().requires_grad_(False)
+        self.teacher = None
+        if request.get("teacher"):
+            teacher_tokenizer = AutoTokenizer.from_pretrained(request["teacher"])
+            if teacher_tokenizer.get_vocab() != self.tokenizer.get_vocab():
+                raise ValueError("the teacher must share the student's tokenizer")
+            self.teacher = AutoModelForCausalLM.from_pretrained(
+                request["teacher"], dtype=dtype, use_safetensors=True, device_map={"": str(self.device)},
+                **({"attn_implementation": "eager"} if self.device.type == "cpu" else {}),
+            ).eval().requires_grad_(False)
         self.model.eval()
         self.trainable = [p for p in self.model.parameters() if p.requires_grad]
         if not self.trainable:
@@ -373,6 +382,14 @@ class Worker:
 
         logits = checkpoint(forward, ids, use_reentrant=False) if recompute else forward(ids)
         return logits.float().log_softmax(dim=-1)
+
+    @torch.no_grad()
+    def teacher_scores(self, request):
+        """The teacher's log-probability of each sampled completion token."""
+        prompt, completion = request["prompt"], request["completion"]
+        logs = self.distribution(self.teacher, prompt + completion, len(prompt) - 1)
+        ids = torch.tensor(completion, device=logs.device).unsqueeze(-1)
+        return logs.gather(-1, ids).squeeze(-1).tolist()
 
     def reward_text(self, tokens):
         marker = self.answer_marker
@@ -579,7 +596,7 @@ def main():
     worker = Worker()
     operations = {
         name: getattr(worker, name)
-        for name in ("load", "encode", "sample", "score", "backward", "step", "save", "checkpoint", "rank_means", "eval_sample", "reward")
+        for name in ("load", "encode", "sample", "score", "backward", "step", "save", "checkpoint", "rank_means", "eval_sample", "reward", "teacher_scores")
     }
     # Keep third-party progress output out of the JSON response stream.
     # Native backends such as Gloo write directly to fd 1.

@@ -103,6 +103,7 @@ and use prompts of varied difficulty.
 | Control evaluation sampling | `eval_temperature` (default 1.0; 0 decodes greedily) and `eval_top_p` apply to evaluation only; training always samples at 1.0. `eval_answers` names a JSON-lines file that receives every evaluation answer with its prompt index, reward and verifier key (for majority voting). Set `rollout_batch_size` to sample a prompt's answers in one batch. |
 | Combine several prompts per update | Set `prompts_per_step`. Each optimizer step samples that many prompt groups and adds their gradients; a step is skipped only when every group is tied. |
 | Shape training rewards | `require_stop: true` gives no reward to answers cut off at `max_new_tokens`. `length_penalty` (0 to 1) takes that share of a rewarded answer's reward at the length limit, in proportion to its length, so shorter correct answers win. Evaluation is not shaped. |
+| Distill on policy from a teacher | Set `teacher` to a Hugging Face checkpoint with the student's tokenizer (otherwise the job stops). The student samples answers as in GRPO, and each sampled token's advantage is the teacher's log-probability minus the student's, a sampled estimate of reverse KL; no reward function is needed. Rewards are still computed from the dataset's answers and reported. Each step adds `teacher_kl`. Set `kl_weight` to 0 unless the student should also stay near its start. |
 
 ## Compatibility
 
