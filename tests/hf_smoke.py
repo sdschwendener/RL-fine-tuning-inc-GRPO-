@@ -283,7 +283,25 @@ def check_evaluation_options(binary, root):
     assert len(greedy) == 4 and len({a["answer"] for a in greedy}) == 1 and greedy == again, (greedy, again)
     sampled, rewards = evaluate("batched", rollout_batch_size=4, eval_temperature=0.7, eval_top_p=0.9)
     assert len(sampled) == 4 and rewards == [sum(a["reward"] for a in sampled) / 4], (sampled, rewards)
+    assert all("key" in a for a in sampled), sampled
     print("greedy evaluation repeated one answer, and batched answers were written", flush=True)
+
+
+def check_prompts_per_step(binary, root):
+    """Two prompt groups per step, with reward shaping, report length and truncation."""
+    dataset = root / "two-prompts.jsonl"
+    dataset.write_text("".join(json.dumps({"prompt": p, "answer": "r"}) + "\n" for p in ("p", "q")))
+    job = root / "batched-train.json"
+    job.write_text(json.dumps({
+        "model": str(root / "llama"), "dataset": str(dataset), "output": str(root / "batched-train"), "device": "cpu",
+        "steps": 2, "prompts_per_step": 2, "group_size": 4, "max_new_tokens": 2, "require_stop": True,
+        "length_penalty": 0.1,
+    }))
+    out = subprocess.run([binary, "train", str(job)], text=True, stdout=subprocess.PIPE, check=True,
+                         env={**os.environ, "GRPO_PYTHON": sys.executable}).stdout
+    steps = [line for line in out.splitlines() if line.startswith("step ")]
+    assert len(steps) == 2 and all("answer_length" in s and "truncated_fraction" in s for s in steps), steps
+    print("two prompts per step trained, with answer length and truncation reported", flush=True)
 
 
 def check_final_eval_failure(binary, root):
@@ -322,3 +340,4 @@ if __name__ == "__main__":
         check_prompt_scores(sys.argv[1], root)
         check_adapter(sys.argv[1], root)
         check_evaluation_options(sys.argv[1], root)
+        check_prompts_per_step(sys.argv[1], root)

@@ -35,6 +35,16 @@ struct Job {
     learning_rate: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
     warmup_steps: Option<usize>,
+    /// Prompt groups whose gradients each optimizer step combines.
+    #[serde(skip_serializing_if = "is_one")]
+    prompts_per_step: usize,
+    /// Answers that never reached a stop token earn nothing in training.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    require_stop: bool,
+    /// In training, a rewarded answer loses this share of its reward at
+    /// `max_new_tokens`, in proportion to its length, so shorter ones win.
+    #[serde(skip_serializing_if = "is_zero")]
+    length_penalty: f64,
     optimizer: String,
     clip: f64,
     kl_weight: f64,
@@ -94,6 +104,9 @@ impl Default for Job {
             epochs: 2,
             learning_rate: 1e-4,
             warmup_steps: None,
+            prompts_per_step: 1,
+            require_stop: false,
+            length_penalty: 0.0,
             optimizer: "adamw".into(),
             clip: 0.2,
             kl_weight: 0.01,
@@ -147,6 +160,8 @@ impl Job {
             || !matches!(self.dtype.as_str(), "auto" | "float32" | "bfloat16")
             || !matches!(self.optimizer.as_str(), "adamw" | "adafactor")
             || self.group_size < 2
+            || self.prompts_per_step == 0
+            || !(0.0..=1.0).contains(&self.length_penalty)
             || self.rollout_batch_size == 0
             || self.max_new_tokens == 0
             || self.max_context <= self.max_new_tokens
@@ -241,6 +256,33 @@ struct Rollout {
     tokens: Vec<i64>,
     old: Vec<f64>,
     text: String,
+    /// Whether the answer ended with a stop token rather than the length limit.
+    #[serde(default = "yes")]
+    stopped: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+fn is_one(n: &usize) -> bool {
+    *n == 1
+}
+
+fn is_zero(x: &f64) -> bool {
+    *x == 0.0
+}
+
+/// Training-only reward shaping: no reward without a stop, and less for length.
+fn shape(job: &Job, rollouts: &[Rollout], rewards: &mut [f64]) {
+    for (reward, rollout) in rewards.iter_mut().zip(rollouts) {
+        if job.require_stop && !rollout.stopped {
+            *reward = 0.0;
+        } else if *reward > 0.0 {
+            *reward *=
+                1.0 - job.length_penalty * rollout.tokens.len() as f64 / job.max_new_tokens as f64;
+        }
+    }
 }
 
 struct Backend {
@@ -445,7 +487,14 @@ fn evaluate(
         let rewards = rewards(job, row, &rollouts, backend)?;
         scores[i] = rewards.iter().sum::<f64>() / rewards.len() as f64;
         for (rollout, reward) in rollouts.iter().zip(&rewards) {
-            answers += &json!({"prompt": i, "answer": rollout.text, "reward": reward}).to_string();
+            // The verifier's key lets the reader count matching answers (majority voting).
+            let key = job
+                .reward_program
+                .is_none()
+                .then(|| row.verifier.key(&rollout.text))
+                .flatten();
+            answers += &json!({"prompt": i, "answer": rollout.text, "reward": reward, "key": key})
+                .to_string();
             answers.push('\n');
         }
     }
@@ -498,19 +547,40 @@ fn train(path: &str) -> Result<()> {
         evaluate(&job, rows, &mut backend, start, rank, world)?;
     }
     for step in start..job.steps {
-        let example = step
-            .checked_mul(world)
-            .and_then(|n| n.checked_add(rank))
-            .ok_or("prompt index overflow")?;
-        let row = &examples[example % examples.len()];
-        let (prompt, rollouts) = sample_group(&job, row, &mut backend, None)?;
-        let rewards = rewards(&job, row, &rollouts, &mut backend)?;
-        let advantages = group_advantages(&rewards);
-        let local_tokens = rollouts.iter().map(|r| r.tokens.len()).sum::<usize>();
-        let local_reward = rewards.iter().sum::<f64>() / rewards.len() as f64;
-        let tied = f64::from(advantages.iter().all(|&a| a == 0.0));
-        let local = [local_tokens as f64, local_reward, tied];
-        let [tokens, mean_reward, tied_fraction] = if world == 1 {
+        // Each step takes the next prompts_per_step prompts on every rank.
+        let mut groups = Vec::new();
+        for slot in 0..job.prompts_per_step {
+            let example = step
+                .checked_mul(job.prompts_per_step)
+                .and_then(|n| n.checked_add(slot))
+                .and_then(|n| n.checked_mul(world))
+                .and_then(|n| n.checked_add(rank))
+                .ok_or("prompt index overflow")?;
+            let row = &examples[example % examples.len()];
+            let (prompt, rollouts) = sample_group(&job, row, &mut backend, None)?;
+            let mut rewards = rewards(&job, row, &rollouts, &mut backend)?;
+            shape(&job, &rollouts, &mut rewards);
+            let advantages = group_advantages(&rewards);
+            groups.push((prompt, rollouts, rewards, advantages));
+        }
+        // A tied group still takes part in a mixed step, with zero advantage, so
+        // every rank makes the same number of backward passes, as data parallel
+        // training requires.
+        let answers = || groups.iter().flat_map(|g| &g.1);
+        let count = (job.prompts_per_step * job.group_size) as f64;
+        let local = [
+            answers().map(|r| r.tokens.len()).sum::<usize>() as f64,
+            groups.iter().flat_map(|g| &g.2).sum::<f64>() / count,
+            groups
+                .iter()
+                .filter(|g| g.3.iter().all(|&a| a == 0.0))
+                .count() as f64
+                / job.prompts_per_step as f64,
+            answers().map(|r| r.tokens.len()).sum::<usize>() as f64 / count,
+            answers().filter(|r| !r.stopped).count() as f64 / count,
+        ];
+        let [tokens, mean_reward, tied_fraction, answer_length, truncated_fraction] = if world == 1
+        {
             local
         } else {
             backend.call(json!({"op": "rank_means", "values": local}))?
@@ -524,7 +594,13 @@ fn train(path: &str) -> Result<()> {
         let mut kl_sum = 0.0;
         let mut clipped = 0.0;
         for _ in 0..if skipped { 0 } else { job.epochs } {
-            for (rollout, advantage) in rollouts.iter().zip(&advantages) {
+            let pairs = groups.iter().flat_map(|(prompt, rollouts, _, advantages)| {
+                rollouts
+                    .iter()
+                    .zip(advantages)
+                    .map(move |pair| (prompt, pair))
+            });
+            for (prompt, (rollout, advantage)) in pairs {
                 let current: Vec<f64> = backend.call(json!({
                     "op": "score", "prompt": prompt, "completion": rollout.tokens
                 }))?;
@@ -566,7 +642,8 @@ fn train(path: &str) -> Result<()> {
                 )
             };
             println!(
-                "step {} reward {mean_reward:.3} tied_fraction {tied_fraction:.3} lr {lr:.6e} {update}",
+                "step {} reward {mean_reward:.3} tied_fraction {tied_fraction:.3} answer_length {answer_length:.1} \
+                 truncated_fraction {truncated_fraction:.3} lr {lr:.6e} {update}",
                 step + 1,
             );
         }
@@ -726,6 +803,24 @@ mod tests {
                 "{verifier}: {text:?}"
             );
         }
+    }
+
+    #[test]
+    fn shaping_needs_a_stop_and_favours_short_answers() {
+        let rollout = |length: usize, stopped| Rollout {
+            tokens: vec![0; length],
+            old: vec![0.0; length],
+            text: String::new(),
+            stopped,
+        };
+        let rollouts = [rollout(2, true), rollout(8, true), rollout(8, false), rollout(4, true)];
+        let job = Job { max_new_tokens: 8, require_stop: true, length_penalty: 0.5, ..Job::default() };
+        let mut rewards = [1.0, 1.0, 1.0, 0.0];
+        shape(&job, &rollouts, &mut rewards);
+        assert_eq!(rewards, [0.875, 0.5, 0.0, 0.0]);
+        let mut unshaped = [1.0, 0.0];
+        shape(&Job::default(), &rollouts[2..], &mut unshaped);
+        assert_eq!(unshaped, [1.0, 0.0]);
     }
 
     #[test]
