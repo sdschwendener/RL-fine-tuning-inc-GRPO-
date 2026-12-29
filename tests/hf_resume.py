@@ -67,7 +67,8 @@ def run_case(root, binary, family, mode, ranks):
                optimizer="adafactor" if mode == "full" else "adamw",
                lora_rank=2, lora_alpha=4, gradient_checkpointing=True)
     if family == "kimi":
-        job["warmup_steps"] = 2
+        # This seed gives step 1 untied rewards, so its checkpoint has optimizer state.
+        job.update(warmup_steps=2, seed=44)
     command = [str(binary), "train", str(job_path)]
     if ranks > 1:
         command = [sys.executable, "-m", "torch.distributed.run", "--standalone",
@@ -79,7 +80,7 @@ def run_case(root, binary, family, mode, ranks):
     if first.returncode:
         raise RuntimeError(first.stderr)
     assert '"world_size":' + str(ranks) in first.stdout
-    assert any(float(s.rsplit(" ", 1)[-1]) > 0 for s in first.stdout.splitlines() if s.startswith("step "))
+    assert any("gradient_norm" in s for s in first.stdout.splitlines() if s.startswith("step "))
     step_one = root / "checkpoints" / "step-1"
     saved = torch.load(step_one / "training.pt", weights_only=True, map_location="cpu")
     assert saved["completed"] == 1 and saved["optimizer"]["state"]

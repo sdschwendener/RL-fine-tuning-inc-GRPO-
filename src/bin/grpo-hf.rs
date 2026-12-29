@@ -155,6 +155,53 @@ struct Example {
     prompt: Option<String>,
     messages: Option<Vec<Message>>,
     answer: String,
+    /// Other answers that earn full reward.
+    #[serde(default)]
+    alternate_answers: Vec<String>,
+    #[serde(default)]
+    verifier: Verifier,
+}
+
+impl Example {
+    fn accepts(&self, text: &str) -> bool {
+        let Some(key) = self.verifier.key(text) else {
+            return false;
+        };
+        self.answers()
+            .any(|answer| self.verifier.key(answer).as_ref() == Some(&key))
+    }
+
+    fn answers(&self) -> impl Iterator<Item = &String> {
+        std::iter::once(&self.answer).chain(&self.alternate_answers)
+    }
+}
+
+/// How the built-in reward compares text. These rules match Hearth's.
+#[derive(Clone, Copy, Default, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Verifier {
+    #[default]
+    Exact,
+    Integer,
+    /// The last line must be the only one that starts with `Final:`.
+    FinalLine,
+}
+
+impl Verifier {
+    /// The part of `text` to compare, or `None` if it breaks the format.
+    fn key(self, text: &str) -> Option<String> {
+        let text = text.trim();
+        match self {
+            Self::Exact => (!text.is_empty()).then(|| text.to_owned()),
+            Self::Integer => text.parse::<i128>().ok().map(|n| n.to_string()),
+            Self::FinalLine => {
+                let mut lines = text.lines().rev();
+                let value = lines.next()?.trim_start().strip_prefix("Final:")?.trim();
+                let repeated = lines.any(|line| line.trim_start().starts_with("Final:"));
+                (!value.is_empty() && !repeated).then(|| value.to_owned())
+            }
+        }
+    }
 }
 
 #[derive(Deserialize, serde::Serialize)]
@@ -261,11 +308,12 @@ fn rewards(
     let Some(program) = &job.reward_program else {
         return Ok(rollouts
             .iter()
-            .map(|rollout| f64::from(rollout.text.trim() == row.answer.trim()))
+            .map(|rollout| f64::from(row.accepts(&rollout.text)))
             .collect());
     };
     let request = json!({
         "prompt": row.prompt, "messages": row.messages, "answer": row.answer,
+        "alternate_answers": row.alternate_answers, "verifier": row.verifier,
         "completions": rollouts.iter().map(|rollout| &rollout.text).collect::<Vec<_>>()
     });
     let scores: Vec<f64> = backend.call(json!({
@@ -301,6 +349,16 @@ fn load_examples(path: &str) -> Result<Vec<Example>> {
         })
     {
         return Err("dataset requires examples with one nonempty prompt or messages field and a nonempty answer".into());
+    }
+    if let Some(row) = examples.iter().position(|row| {
+        row.answers()
+            .any(|answer| row.verifier.key(answer).is_none())
+    }) {
+        return Err(format!(
+            "dataset example {}: every answer must fit its verifier",
+            row + 1
+        )
+        .into());
     }
 
     Ok(examples)
@@ -413,16 +471,15 @@ fn train(path: &str) -> Result<()> {
         } else {
             backend.call(json!({"op": "rank_means", "values": local}))?
         };
+        // Without a preferred answer, only the KL penalty and Adam's momentum would
+        // move the weights, and momentum can carry them away from the reference.
+        let skipped = tied_fraction == 1.0;
         let warmup = job.warmup_steps.unwrap_or(0);
         let lr = job.learning_rate * ((step + 1) as f64 / warmup.max(step + 1) as f64);
         let mut max_gradient = 0.0_f64;
         let mut kl_sum = 0.0;
         let mut clipped = 0.0;
-        for _ in 0..job.epochs {
-            // Adam momentum can move weights even with a zero gradient.
-            if tied_fraction == 1.0 && job.kl_weight == 0.0 {
-                break;
-            }
+        for _ in 0..if skipped { 0 } else { job.epochs } {
             for (rollout, advantage) in rollouts.iter().zip(&advantages) {
                 let current: Vec<f64> = backend.call(json!({
                     "op": "score", "prompt": prompt, "completion": rollout.tokens
@@ -457,12 +514,16 @@ fn train(path: &str) -> Result<()> {
             backend.call(json!({"op": "rank_means", "values": local}))?
         };
         if rank == 0 {
+            let update = if skipped {
+                "update skipped".into()
+            } else {
+                format!(
+                    "kl {kl:.6} clip_fraction {clip_fraction:.3} gradient_norm {max_gradient:.6}"
+                )
+            };
             println!(
-                "step {} reward {:.3} tied_fraction {tied_fraction:.3} lr {lr:.6e} \
-                 kl {kl:.6} clip_fraction {clip_fraction:.3} gradient_norm {:.6}",
+                "step {} reward {mean_reward:.3} tied_fraction {tied_fraction:.3} lr {lr:.6e} {update}",
                 step + 1,
-                mean_reward,
-                max_gradient
             );
         }
         if let Some(dir) = &job.checkpoint_dir {
@@ -578,5 +639,64 @@ fn main() -> Result<()> {
             Ok(())
         }
         _ => Err(USAGE.into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn example(verifier: &str, answer: &str, alternates: &[&str]) -> Example {
+        serde_json::from_value(json!({
+            "prompt": "p", "answer": answer, "alternate_answers": alternates, "verifier": verifier
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn verifiers_score_answers_and_alternates() {
+        for (verifier, answer, alternates, text, accepted) in [
+            ("exact", "4", &["four"][..], " four\n", true),
+            ("exact", "4", &["four"], "Four", false),
+            ("exact", "4", &[], "", false),
+            ("integer", "4", &["-7"], " +004 ", true),
+            ("integer", "4", &["-7"], "-07", true),
+            ("integer", "4", &[], "4.0", false),
+            (
+                "final_line",
+                "Final: 3",
+                &["Final: three"],
+                "So\nFinal:  three ",
+                true,
+            ),
+            ("final_line", "Final: 3", &[], "3", false),
+            ("final_line", "Final: 3", &[], "Final: 4\nFinal: 3", false),
+            ("final_line", "Final: 3", &[], "Final: 3\nDone", false),
+        ] {
+            assert_eq!(
+                example(verifier, answer, alternates).accepts(text),
+                accepted,
+                "{verifier}: {text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn rows_without_the_new_fields_need_an_exact_match() {
+        let row: Example = serde_json::from_str(r#"{"prompt":"p","answer":" 4 "}"#).unwrap();
+        assert!(row.accepts("4\n") && !row.accepts("04"));
+    }
+
+    #[test]
+    fn answers_must_fit_their_verifier() {
+        let path = std::env::temp_dir().join(format!("grpo-verifier-{}", std::process::id()));
+        std::fs::write(
+            &path,
+            r#"{"prompt":"p","answer":"4","alternate_answers":["four"],"verifier":"integer"}"#,
+        )
+        .unwrap();
+        let result = load_examples(path.to_str().unwrap());
+        std::fs::remove_file(&path).unwrap();
+        assert!(result.err().unwrap().to_string().contains("example 1"));
     }
 }

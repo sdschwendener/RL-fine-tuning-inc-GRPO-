@@ -84,12 +84,15 @@ update all weights. This requires more memory.
 
 ## Getting useful results
 
-The default reward is an exact match after trimming whitespace. If
-`tied_fraction` stays at `1.0`, every answer in each group earned the same
-score. Check the answer format and use prompts of varied difficulty.
+The default reward is an exact match after trimming whitespace. When every answer
+earns the same score there is nothing to learn, so the step prints `update skipped`
+and leaves the weights unchanged. If this happens often, check the answer format
+and use prompts of varied difficulty.
 
 | Goal | Job settings |
 | --- | --- |
+| Accept several answers | Add `"alternate_answers": ["four"]` to a line in the dataset. |
+| Compare numbers or a final line | Add `"verifier": "integer"` to a line so that `+004` matches `4`, or `"final_line"` to score only a last line such as `Final: 4`. Write the answers in the same format. |
 | Score just the final answer | Set `answer_marker` to a delimiter such as `</think>`. A missing marker scores zero. |
 | Use custom scoring | Set `reward_program` to a trusted executable. It reads the example and `completions` as JSON on stdin and returns one score per completion as a JSON array. |
 | Measure improvement | Set `eval_dataset` to a separate JSONL file to compare held-out rewards before and after training. |
