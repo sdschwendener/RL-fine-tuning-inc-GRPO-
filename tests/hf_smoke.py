@@ -304,12 +304,12 @@ def check_prompts_per_step(binary, root):
     print("two prompts per step trained, with answer length and truncation reported", flush=True)
 
 
-def check_distillation(binary, root):
+def check_distillation(binary, root, family="llama"):
     """On-policy distillation moves the student toward the teacher's preference."""
-    job = root / "distill.json"
-    output = root / "distilled"
+    job = root / f"distill-{family}.json"
+    output = root / f"distilled-{family}"
     job.write_text(json.dumps({
-        "model": str(root / "llama"), "teacher": str(root / "llama-full"), "dataset": str(root / "prompts.jsonl"),
+        "model": str(root / family), "teacher": str(root / f"{family}-full"), "dataset": str(root / "prompts.jsonl"),
         "output": str(output), "device": "cpu", "mode": "lora", "lora_rank": 2, "lora_alpha": 4,
         "steps": 4, "group_size": 8, "max_new_tokens": 1, "learning_rate": 0.05, "kl_weight": 0,
     }))
@@ -317,6 +317,9 @@ def check_distillation(binary, root):
                          env={**os.environ, "GRPO_PYTHON": sys.executable}).stdout
     steps = [line for line in out.splitlines() if line.startswith("step ")]
     assert len(steps) == 4 and all("teacher_kl" in s and "update skipped" not in s for s in steps), steps
+    if family != "llama":
+        print(f"{family} distillation trained with a {family} teacher", flush=True)
+        return
     base = AutoModelForCausalLM.from_pretrained(root / "llama", use_safetensors=True)
     teacher = AutoModelForCausalLM.from_pretrained(root / "llama-full", use_safetensors=True)
     p = {name: logits(m).softmax(-1)[0, 0, 4].item() for name, m in
@@ -365,3 +368,4 @@ if __name__ == "__main__":
         check_evaluation_options(sys.argv[1], root)
         check_prompts_per_step(sys.argv[1], root)
         check_distillation(sys.argv[1], root)
+        check_distillation(sys.argv[1], root, "qwen")
