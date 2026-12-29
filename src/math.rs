@@ -112,11 +112,28 @@ const NOISE: [&str; 14] = [
     "$",
 ];
 
+/// LaTeX wrappers around words: their contents count, unless they are units.
+const WORDS: [&str; 4] = ["\\text", "\\textbf", "\\mathrm", "\\mbox"];
+
 fn canonical(answer: &str) -> Option<String> {
-    let mut s = answer.trim().trim_end_matches('.').to_owned();
-    for wrapper in ["\\text", "\\textbf", "\\mathrm", "\\mbox"] {
+    // A number followed by units, such as `18 \text{ dollars}`, is that number.
+    let mut bare = answer.to_owned();
+    for wrapper in WORDS {
+        bare = remove(&bare, wrapper);
+    }
+    if let Some(number) = clean(&bare).filter(|s| rational(s).is_some()) {
+        return Some(normal(&number));
+    }
+    let mut s = answer.to_owned();
+    for wrapper in WORDS {
         s = unwrap(&s, wrapper);
     }
+    clean(&s).map(|s| normal(&s))
+}
+
+/// The answer without spacing, decoration or a lone variable assignment.
+fn clean(answer: &str) -> Option<String> {
+    let mut s = answer.trim().trim_end_matches('.').to_owned();
     for noise in NOISE {
         s = s.replace(noise, "");
     }
@@ -128,14 +145,37 @@ fn canonical(answer: &str) -> Option<String> {
             s.drain(..2);
         }
     }
-    if s.is_empty() {
-        return None;
-    }
-    Some(match rational(&s) {
+    (!s.is_empty()).then_some(s)
+}
+
+/// Numbers as reduced fractions; anything else unchanged.
+fn normal(s: &str) -> String {
+    match rational(s) {
         Some((n, 1)) => n.to_string(),
         Some((n, d)) => format!("{n}/{d}"),
-        None => s,
-    })
+        None => s.to_owned(),
+    }
+}
+
+/// Delete every `\command{x}` with its contents.
+fn remove(text: &str, command: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(at) = rest.find(command) {
+        let after = &rest[at + command.len()..];
+        match braced(after) {
+            Some(inner) => {
+                out.push_str(&rest[..at]);
+                rest = &after[inner.len() + 2..];
+            }
+            None => {
+                out.push_str(&rest[..at + command.len()]);
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 /// Replace every `\command{x}` with `x`.
@@ -251,6 +291,8 @@ mod tests {
             ("5", "x = 5"),
             ("\\text{Monday}", "The day is \\boxed{\\text{Monday}}."),
             ("12", "\\boxed{ 12 }"),
+            ("18", "\\boxed{18 \\text{ dollars}}"),
+            ("5", "\\boxed{5\\,\\mathrm{cm}}"),
         ] {
             assert_eq!(key(a), key(b), "{a:?} and {b:?}");
             assert!(key(a).is_some(), "{a:?}");
@@ -265,6 +307,7 @@ mod tests {
             ("2", "\\boxed{3}"),
             ("x^2+1", "x^2-1"),
             ("10", "100"),
+            ("2", "2x"),
         ] {
             assert_ne!(key(a), key(b), "{a:?} and {b:?}");
         }

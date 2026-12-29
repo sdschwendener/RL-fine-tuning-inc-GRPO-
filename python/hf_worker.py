@@ -200,7 +200,10 @@ class Worker:
             dist.broadcast_object_list(versions, src=0)
             revision = versions[0]
         if request.get("checkpoint_dir") or request.get("resume_from"):
-            excluded = {"op", "steps", "output", "resume_from", "checkpoint_dir", "checkpoint_every", "merge_lora", "eval_dataset"}
+            # The teacher shapes training but not the saved state, so a checkpoint can
+            # be exported or scored without loading it again.
+            excluded = {"op", "steps", "output", "resume_from", "checkpoint_dir", "checkpoint_every", "merge_lora", "eval_dataset",
+                        "teacher"}
             self.signature = {k: v for k, v in request.items() if k not in excluded}
             self.signature["dataset_sha256"] = sha256(request["dataset"])
             if request.get("reward_program"):
@@ -302,7 +305,8 @@ class Worker:
             teacher_tokenizer = AutoTokenizer.from_pretrained(request["teacher"])
             if teacher_tokenizer.get_vocab() != self.tokenizer.get_vocab():
                 raise ValueError("the teacher must share the student's tokenizer")
-            self.teacher = AutoModelForCausalLM.from_pretrained(
+            # Same family as the student, so the student's model class applies.
+            self.teacher = auto_class.from_pretrained(
                 request["teacher"], dtype=dtype, use_safetensors=True, device_map={"": str(self.device)},
                 **({"attn_implementation": "eager"} if self.device.type == "cpu" else {}),
             ).eval().requires_grad_(False)
