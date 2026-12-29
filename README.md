@@ -93,6 +93,7 @@ and use prompts of varied difficulty.
 | --- | --- |
 | Accept several answers | Add `"alternate_answers": ["four"]` to a line in the dataset. |
 | Compare numbers or a final line | Add `"verifier": "integer"` to a line so that `+004` matches `4`, or `"final_line"` to score only a last line such as `Final: 4`. Write the answers in the same format. |
+| Check math answers | Add `"verifier": "math"`. The final answer is the last `\boxed{}`, the text after `####` or "answer is", or in prose the last number. LaTeX spacing and wrappers are ignored and numbers compare as exact fractions, so `\boxed{0.5}` matches `1/2` and `1,000` matches `1000.0`. Hearth has no equivalent. |
 | Score just the final answer | Set `answer_marker` to a delimiter such as `</think>`. A missing marker scores zero. |
 | Use custom scoring | Set `reward_program` to a trusted executable. It reads the example and `completions` as JSON on stdin and returns one score per completion as a JSON array. |
 | Measure improvement | Set `eval_dataset` to a separate JSONL file to compare held-out rewards before and after training. |

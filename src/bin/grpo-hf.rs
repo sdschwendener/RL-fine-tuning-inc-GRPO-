@@ -180,7 +180,7 @@ impl Example {
     }
 }
 
-/// How the built-in reward compares text. These rules match Hearth's.
+/// How the built-in reward compares text. The first three match Hearth's.
 #[derive(Clone, Copy, Default, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum Verifier {
@@ -189,6 +189,9 @@ enum Verifier {
     Integer,
     /// The last line must be the only one that starts with `Final:`.
     FinalLine,
+    /// The final answer of a math solution, compared as an exact value: see
+    /// `rust_grpo::math`. Hearth has no equivalent.
+    Math,
 }
 
 impl Verifier {
@@ -204,6 +207,7 @@ impl Verifier {
                 let repeated = lines.any(|line| line.trim_start().starts_with("Final:"));
                 (!value.is_empty() && !repeated).then(|| value.to_owned())
             }
+            Self::Math => rust_grpo::math::key(text),
         }
     }
 }
@@ -678,6 +682,9 @@ mod tests {
             ("final_line", "Final: 3", &[], "3", false),
             ("final_line", "Final: 3", &[], "Final: 4\nFinal: 3", false),
             ("final_line", "Final: 3", &[], "Final: 3\nDone", false),
+            ("math", "1/2", &[], "Half of it: \\boxed{0.5}", true),
+            ("math", "1/2", &["0.25"], "So the answer is 1/4.", true),
+            ("math", "1/2", &[], "\\boxed{0.6}", false),
         ] {
             assert_eq!(
                 example(verifier, answer, alternates).accepts(text),
