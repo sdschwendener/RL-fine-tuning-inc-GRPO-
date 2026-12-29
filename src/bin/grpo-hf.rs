@@ -52,6 +52,9 @@ struct Job {
     #[serde(skip_serializing)]
     reward_timeout_seconds: u64,
     eval_dataset: Option<String>,
+    /// Where to write the mean reward of each evaluation prompt, in dataset order.
+    #[serde(skip_serializing)]
+    eval_rewards: Option<String>,
     resume_from: Option<String>,
     checkpoint_dir: Option<String>,
     checkpoint_every: usize,
@@ -93,6 +96,7 @@ impl Default for Job {
             worker_timeout_seconds: 3600,
             reward_timeout_seconds: 300,
             eval_dataset: None,
+            eval_rewards: None,
             resume_from: None,
             checkpoint_dir: None,
             checkpoint_every: 0,
@@ -130,7 +134,7 @@ impl Job {
             || self.rollout_batch_size == 0
             || self.max_new_tokens == 0
             || self.max_context <= self.max_new_tokens
-            || self.steps == 0
+            || (self.steps == 0 && self.eval_dataset.is_none())
             || self.epochs == 0
             || self.worker_timeout_seconds == 0
             || self.reward_timeout_seconds == 0
@@ -406,28 +410,30 @@ fn evaluate(
     rank: usize,
     world: usize,
 ) -> Result<()> {
-    let mut total = 0.0;
-    let mut count = 0;
+    let mut scores = vec![0.0; rows.len()];
     for i in (rank..rows.len()).step_by(world) {
         let row = &rows[i];
         let seed = job
             .seed
             .wrapping_add((i as u64).wrapping_mul(job.group_size as u64));
         let (_, rollouts) = sample_group(job, row, backend, Some(seed))?;
-        total += rewards(job, row, &rollouts, backend)?.iter().sum::<f64>();
-        count += rollouts.len();
+        let rewards = rewards(job, row, &rollouts, backend)?;
+        scores[i] = rewards.iter().sum::<f64>() / rewards.len() as f64;
     }
-    let (count_mean, total_mean): (f64, f64) = if world > 1 {
-        backend.call(json!({"op": "rank_means", "values": [count, total]}))?
-    } else {
-        (count as f64, total)
-    };
+    if world > 1 {
+        // Each prompt was scored by one rank, so its sum over ranks is its score.
+        let means: Vec<f64> = backend.call(json!({"op": "rank_means", "values": scores}))?;
+        scores = means.into_iter().map(|mean| mean * world as f64).collect();
+    }
     if rank == 0 {
         println!(
             "evaluation step {step} prompts {} mean_reward {:.6}",
             rows.len(),
-            total_mean / count_mean
+            scores.iter().sum::<f64>() / rows.len() as f64
         );
+        if let Some(path) = &job.eval_rewards {
+            std::fs::write(path, json!(scores).to_string())?;
+        }
     }
     Ok(())
 }

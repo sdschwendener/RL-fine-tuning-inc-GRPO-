@@ -95,7 +95,7 @@ def run_case(root, binary, family, mode, ranks):
         assert not torch.equal(saved["rng"][0]["cpu"], saved["rng"][1]["cpu"])
     held_out = root / "eval.jsonl"
     held_out.write_text('{"prompt":"g p","answer":"r"}\n{"prompt":"w b","answer":"b"}\n{"prompt":"r g","answer":"b"}\n')
-    job.update(resume_from=str(step_one), output=str(root / "resumed"), eval_dataset=str(held_out),
+    job.update(resume_from=str(step_one), output=str(root / "resumed"), eval_dataset=str(held_out), eval_rewards=str(root / "rewards.json"),
                checkpoint_dir=None, checkpoint_every=0)
     job_path.write_text(json.dumps(job))
     second = subprocess.run(command, env=env, capture_output=True, text=True)
@@ -106,6 +106,8 @@ def run_case(root, binary, family, mode, ranks):
     metrics = [line for line in second.stdout.splitlines() if line.startswith("evaluation step ")]
     assert [line.split()[2:5] for line in metrics] == [["1", "prompts", "3"], ["2", "prompts", "3"]]
     assert all(0 <= float(line.rsplit(" ", 1)[-1]) <= 1 for line in metrics)
+    rewards = json.loads((root / "rewards.json").read_text())
+    assert len(rewards) == 3 and abs(sum(rewards) / 3 - float(metrics[-1].rsplit(" ", 1)[-1])) < 1e-6, rewards
     name = "adapter_model.safetensors" if mode == "lora" else "model.safetensors"
     expected = load_file(root / "final" / name)
     actual = load_file(root / "resumed" / name)

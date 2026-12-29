@@ -218,6 +218,29 @@ def check_alternate_answers(binary, root):
     print("alternate answers earned reward", flush=True)
 
 
+def check_prompt_scores(binary, root):
+    """With zero steps, the engine only evaluates and reports each prompt's pass rate."""
+    scorer, dataset, job, rates = (root / name for name in ("rate_reward", "rates.jsonl", "job.json", "rates.json"))
+    scorer.write_text(f"""#!{sys.executable}
+import json, sys
+row = json.load(sys.stdin)
+count = len(row["completions"])
+print(json.dumps([float(i < count * float(row["answer"])) for i in range(count)]))
+""")
+    scorer.chmod(0o700)
+    expected = [1.0, 0.0, 0.25]
+    dataset.write_text("".join(json.dumps({"prompt": "p", "answer": str(rate)}) + "\n" for rate in expected))
+    job.write_text(json.dumps({
+        "model": str(root / "llama"), "dataset": str(dataset), "eval_dataset": str(dataset), "eval_rewards": str(rates),
+        "output": str(root / "rates"), "device": "cpu", "steps": 0, "max_new_tokens": 1, "reward_program": str(scorer),
+    }))
+    result = subprocess.run([binary, "train", str(job)], text=True, stdout=subprocess.PIPE, check=True,
+                            env={**os.environ, "GRPO_PYTHON": sys.executable})
+    assert json.loads(rates.read_text()) == expected
+    assert result.stdout.count("evaluation step 0") == 1 and "\nstep " not in result.stdout, result.stdout
+    print("each prompt's pass rate was reported without training", flush=True)
+
+
 def check_final_eval_failure(binary, root):
     output = root / "merged"
     scorer = root / "reward"
@@ -251,3 +274,4 @@ if __name__ == "__main__":
         check_final_eval_failure(sys.argv[1], root)
         check_tied_groups(sys.argv[1], root)
         check_alternate_answers(sys.argv[1], root)
+        check_prompt_scores(sys.argv[1], root)
