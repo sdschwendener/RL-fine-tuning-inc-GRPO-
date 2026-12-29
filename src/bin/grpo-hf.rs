@@ -42,6 +42,9 @@ struct Job {
     lora_rank: usize,
     lora_alpha: usize,
     lora_targets: Vec<String>,
+    /// A PEFT LoRA adapter for `model` to start from instead of a new one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    adapter: Option<String>,
     gradient_checkpointing: bool,
     merge_lora: bool,
     reward_program: Option<String>,
@@ -89,6 +92,7 @@ impl Default for Job {
             lora_rank: 8,
             lora_alpha: 16,
             lora_targets: vec!["all-linear".into()],
+            adapter: None,
             gradient_checkpointing: false,
             merge_lora: false,
             reward_program: None,
@@ -145,7 +149,7 @@ impl Job {
             || self.kl_weight < 0.0
             || (self.mode == "lora"
                 && (self.lora_rank == 0 || self.lora_alpha == 0 || self.lora_targets.is_empty()))
-            || (self.mode == "full" && self.merge_lora)
+            || (self.mode == "full" && (self.merge_lora || self.adapter.is_some()))
         {
             return Err("invalid training configuration".into());
         }

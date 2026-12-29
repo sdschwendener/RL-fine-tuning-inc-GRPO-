@@ -99,6 +99,7 @@ and use prompts of varied difficulty.
 | Measure improvement | Set `eval_dataset` to a separate JSONL file to compare held-out rewards before and after training. |
 | Find prompts that are too easy or too hard | Set `eval_rewards` to a file for the mean reward of each evaluation prompt. With `"steps": 0`, the engine evaluates without training. |
 | Resume training | Set `checkpoint_dir` and `checkpoint_every`. Later, point `resume_from` at a step directory and set `steps` to the desired total. |
+| Start from a LoRA adapter | Set `"adapter"` to a PEFT adapter folder trained on `model`, with `"mode": "lora"`. Training continues that adapter, and with `"steps": 0` and an `eval_dataset` the job only evaluates it. |
 
 ## Compatibility
 

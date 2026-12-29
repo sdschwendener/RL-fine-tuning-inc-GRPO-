@@ -269,7 +269,12 @@ class Worker:
         placement = gpu_layer_map(auto_class, config, dtype, limits) if limits else {"": str(self.device)}
         self.model = auto_class.from_pretrained(model_path, device_map=placement, **arguments)
         self.input_device = self.model.get_input_embeddings().weight.device
-        if self.mode == "lora":
+        if self.mode == "lora" and request.get("adapter"):
+            from peft import PeftModel
+
+            # Continue an existing adapter; its own configuration applies.
+            self.model = PeftModel.from_pretrained(self.model, request["adapter"], is_trainable=True)
+        elif self.mode == "lora":
             from peft import LoraConfig, get_peft_model
 
             targets = request["lora_targets"]
