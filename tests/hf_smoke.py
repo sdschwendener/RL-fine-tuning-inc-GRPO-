@@ -261,6 +261,31 @@ def check_adapter(binary, root):
     print(f"a saved adapter scored {trained} again, against {base} for the base model", flush=True)
 
 
+def check_evaluation_options(binary, root):
+    """Greedy evaluation repeats one answer; batched sampling writes every answer."""
+    dataset = root / "prompts.jsonl"
+
+    def evaluate(name, **job):
+        files = {key: root / f"{name}-{key}" for key in ("answers", "rewards")}
+        path = root / f"{name}.json"
+        path.write_text(json.dumps({
+            "model": str(root / "llama"), "dataset": str(dataset), "eval_dataset": str(dataset), "device": "cpu",
+            "steps": 0, "max_new_tokens": 2, "group_size": 4, "output": str(root / name),
+            "eval_answers": str(files["answers"]), "eval_rewards": str(files["rewards"]), **job,
+        }))
+        subprocess.run([binary, "train", str(path)], text=True, stdout=subprocess.PIPE, check=True,
+                       env={**os.environ, "GRPO_PYTHON": sys.executable})
+        answers = [json.loads(line) for line in files["answers"].read_text().splitlines()]
+        return answers, json.loads(files["rewards"].read_text())
+
+    greedy, _ = evaluate("greedy", eval_temperature=0, seed=1)
+    again, _ = evaluate("greedy-again", eval_temperature=0, seed=2)
+    assert len(greedy) == 4 and len({a["answer"] for a in greedy}) == 1 and greedy == again, (greedy, again)
+    sampled, rewards = evaluate("batched", rollout_batch_size=4, eval_temperature=0.7, eval_top_p=0.9)
+    assert len(sampled) == 4 and rewards == [sum(a["reward"] for a in sampled) / 4], (sampled, rewards)
+    print("greedy evaluation repeated one answer, and batched answers were written", flush=True)
+
+
 def check_final_eval_failure(binary, root):
     output = root / "merged"
     scorer = root / "reward"
@@ -296,3 +321,4 @@ if __name__ == "__main__":
         check_alternate_answers(sys.argv[1], root)
         check_prompt_scores(sys.argv[1], root)
         check_adapter(sys.argv[1], root)
+        check_evaluation_options(sys.argv[1], root)

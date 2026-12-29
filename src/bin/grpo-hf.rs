@@ -58,6 +58,15 @@ struct Job {
     /// Where to write the mean reward of each evaluation prompt, in dataset order.
     #[serde(skip_serializing)]
     eval_rewards: Option<String>,
+    /// Where to write every evaluation answer with its reward, as JSON lines.
+    #[serde(skip_serializing)]
+    eval_answers: Option<String>,
+    /// Sampling for evaluation only; training always samples at 1.0. A
+    /// temperature of 0 decodes greedily.
+    #[serde(skip_serializing)]
+    eval_temperature: f64,
+    #[serde(skip_serializing)]
+    eval_top_p: f64,
     resume_from: Option<String>,
     checkpoint_dir: Option<String>,
     checkpoint_every: usize,
@@ -101,6 +110,9 @@ impl Default for Job {
             reward_timeout_seconds: 300,
             eval_dataset: None,
             eval_rewards: None,
+            eval_answers: None,
+            eval_temperature: 1.0,
+            eval_top_p: 1.0,
             resume_from: None,
             checkpoint_dir: None,
             checkpoint_every: 0,
@@ -142,6 +154,8 @@ impl Job {
             || self.epochs == 0
             || self.worker_timeout_seconds == 0
             || self.reward_timeout_seconds == 0
+            || !(self.eval_temperature.is_finite() && self.eval_temperature >= 0.0)
+            || !(self.eval_top_p > 0.0 && self.eval_top_p <= 1.0)
             || !self.learning_rate.is_finite()
             || self.learning_rate <= 0.0
             || !(0.0..1.0).contains(&self.clip)
@@ -394,6 +408,8 @@ fn sample_group(
         if let Some(seed) = eval_seed {
             request["op"] = json!("eval_sample");
             request["seed"] = json!(seed.wrapping_add(rollouts.len() as u64));
+            request["temperature"] = json!(job.eval_temperature);
+            request["top_p"] = json!(job.eval_top_p);
         }
         let batch: Vec<Rollout> = backend.call(request)?;
         if batch.len() != count
@@ -419,6 +435,7 @@ fn evaluate(
     world: usize,
 ) -> Result<()> {
     let mut scores = vec![0.0; rows.len()];
+    let mut answers = String::new();
     for i in (rank..rows.len()).step_by(world) {
         let row = &rows[i];
         let seed = job
@@ -427,6 +444,19 @@ fn evaluate(
         let (_, rollouts) = sample_group(job, row, backend, Some(seed))?;
         let rewards = rewards(job, row, &rollouts, backend)?;
         scores[i] = rewards.iter().sum::<f64>() / rewards.len() as f64;
+        for (rollout, reward) in rollouts.iter().zip(&rewards) {
+            answers += &json!({"prompt": i, "answer": rollout.text, "reward": reward}).to_string();
+            answers.push('\n');
+        }
+    }
+    if let Some(path) = &job.eval_answers {
+        // Each rank scored its own prompts, so each writes its own file.
+        let path = if world > 1 {
+            format!("{path}.rank{rank}")
+        } else {
+            path.clone()
+        };
+        std::fs::write(path, answers)?;
     }
     if world > 1 {
         // Each prompt was scored by one rank, so its sum over ranks is its score.
