@@ -52,6 +52,11 @@ struct Job {
     lora_rank: usize,
     lora_alpha: usize,
     lora_targets: Vec<String>,
+    /// A teacher checkpoint with the student's tokenizer. Training then
+    /// distills on policy: each sampled token's advantage is the teacher's
+    /// log-probability minus the student's, and rewards are only reported.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    teacher: Option<String>,
     /// A PEFT LoRA adapter for `model` to start from instead of a new one.
     #[serde(skip_serializing_if = "Option::is_none")]
     adapter: Option<String>,
@@ -115,6 +120,7 @@ impl Default for Job {
             lora_alpha: 16,
             lora_targets: vec!["all-linear".into()],
             adapter: None,
+            teacher: None,
             gradient_checkpointing: false,
             merge_lora: false,
             reward_program: None,
@@ -560,7 +566,36 @@ fn train(path: &str) -> Result<()> {
             let (prompt, rollouts) = sample_group(&job, row, &mut backend, None)?;
             let mut rewards = rewards(&job, row, &rollouts, &mut backend)?;
             shape(&job, &rollouts, &mut rewards);
-            let advantages = group_advantages(&rewards);
+            // One advantage per sampled token: the group's for GRPO, the
+            // teacher's preference over the student's own choice for distillation.
+            let advantages: Vec<Vec<f64>> = if job.teacher.is_some() {
+                let mut per_token = Vec::new();
+                for rollout in &rollouts {
+                    let teacher: Vec<f64> = backend.call(json!({
+                        "op": "teacher_scores", "prompt": prompt, "completion": rollout.tokens
+                    }))?;
+                    if teacher.len() != rollout.old.len()
+                        || teacher.iter().any(|log| !log.is_finite())
+                    {
+                        return Err("invalid teacher score response".into());
+                    }
+                    per_token.push(
+                        teacher
+                            .iter()
+                            .zip(&rollout.old)
+                            .map(|(t, s)| t - s)
+                            .collect(),
+                    );
+                }
+                per_token
+            } else {
+                let group = group_advantages(&rewards);
+                rollouts
+                    .iter()
+                    .zip(group)
+                    .map(|(r, a)| vec![a; r.tokens.len()])
+                    .collect()
+            };
             groups.push((prompt, rollouts, rewards, advantages));
         }
         // A tied group still takes part in a mixed step, with zero advantage, so
@@ -573,18 +608,24 @@ fn train(path: &str) -> Result<()> {
             groups.iter().flat_map(|g| &g.2).sum::<f64>() / count,
             groups
                 .iter()
-                .filter(|g| g.3.iter().all(|&a| a == 0.0))
+                .filter(|g| g.3.iter().flatten().all(|&a| a == 0.0))
                 .count() as f64
                 / job.prompts_per_step as f64,
             answers().map(|r| r.tokens.len()).sum::<usize>() as f64 / count,
             answers().filter(|r| !r.stopped).count() as f64 / count,
+            // The sampled estimate of reverse KL from the teacher, per token.
+            -groups
+                .iter()
+                .flat_map(|g| g.3.iter().flatten())
+                .sum::<f64>()
+                / answers().map(|r| r.tokens.len()).sum::<usize>().max(1) as f64,
         ];
-        let [tokens, mean_reward, tied_fraction, answer_length, truncated_fraction] = if world == 1
-        {
-            local
-        } else {
-            backend.call(json!({"op": "rank_means", "values": local}))?
-        };
+        let [tokens, mean_reward, tied_fraction, answer_length, truncated_fraction, teacher_kl] =
+            if world == 1 {
+                local
+            } else {
+                backend.call(json!({"op": "rank_means", "values": local}))?
+            };
         // Without a preferred answer, only the KL penalty and Adam's momentum would
         // move the weights, and momentum can carry them away from the reference.
         let skipped = tied_fraction == 1.0;
@@ -600,7 +641,7 @@ fn train(path: &str) -> Result<()> {
                     .zip(advantages)
                     .map(move |pair| (prompt, pair))
             });
-            for (prompt, (rollout, advantage)) in pairs {
+            for (prompt, (rollout, advantages)) in pairs {
                 let current: Vec<f64> = backend.call(json!({
                     "op": "score", "prompt": prompt, "completion": rollout.tokens
                 }))?;
@@ -611,9 +652,10 @@ fn train(path: &str) -> Result<()> {
                 let gradient: Vec<_> = current
                     .iter()
                     .zip(&rollout.old)
-                    .map(|(&now, &old)| {
+                    .zip(advantages)
+                    .map(|((&now, &old), &advantage)| {
                         clipped += f64::from((now - old).exp_m1().abs() > job.clip);
-                        -clipped_policy_gradient(now, old, *advantage, job.clip) / tokens
+                        -clipped_policy_gradient(now, old, advantage, job.clip) / tokens
                     })
                     .collect();
                 if gradient.iter().any(|value| !value.is_finite()) {
@@ -643,8 +685,9 @@ fn train(path: &str) -> Result<()> {
             };
             println!(
                 "step {} reward {mean_reward:.3} tied_fraction {tied_fraction:.3} answer_length {answer_length:.1} \
-                 truncated_fraction {truncated_fraction:.3} lr {lr:.6e} {update}",
+                 truncated_fraction {truncated_fraction:.3}{} lr {lr:.6e} {update}",
                 step + 1,
+                if job.teacher.is_some() { format!(" teacher_kl {teacher_kl:.4}") } else { String::new() },
             );
         }
         if let Some(dir) = &job.checkpoint_dir {
@@ -813,8 +856,18 @@ mod tests {
             text: String::new(),
             stopped,
         };
-        let rollouts = [rollout(2, true), rollout(8, true), rollout(8, false), rollout(4, true)];
-        let job = Job { max_new_tokens: 8, require_stop: true, length_penalty: 0.5, ..Job::default() };
+        let rollouts = [
+            rollout(2, true),
+            rollout(8, true),
+            rollout(8, false),
+            rollout(4, true),
+        ];
+        let job = Job {
+            max_new_tokens: 8,
+            require_stop: true,
+            length_penalty: 0.5,
+            ..Job::default()
+        };
         let mut rewards = [1.0, 1.0, 1.0, 0.0];
         shape(&job, &rollouts, &mut rewards);
         assert_eq!(rewards, [0.875, 0.5, 0.0, 0.0]);

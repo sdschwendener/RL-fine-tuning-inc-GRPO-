@@ -304,6 +304,29 @@ def check_prompts_per_step(binary, root):
     print("two prompts per step trained, with answer length and truncation reported", flush=True)
 
 
+def check_distillation(binary, root):
+    """On-policy distillation moves the student toward the teacher's preference."""
+    job = root / "distill.json"
+    output = root / "distilled"
+    job.write_text(json.dumps({
+        "model": str(root / "llama"), "teacher": str(root / "llama-full"), "dataset": str(root / "prompts.jsonl"),
+        "output": str(output), "device": "cpu", "mode": "lora", "lora_rank": 2, "lora_alpha": 4,
+        "steps": 4, "group_size": 8, "max_new_tokens": 1, "learning_rate": 0.05, "kl_weight": 0,
+    }))
+    out = subprocess.run([binary, "train", str(job)], text=True, stdout=subprocess.PIPE, check=True,
+                         env={**os.environ, "GRPO_PYTHON": sys.executable}).stdout
+    steps = [line for line in out.splitlines() if line.startswith("step ")]
+    assert len(steps) == 4 and all("teacher_kl" in s and "update skipped" not in s for s in steps), steps
+    base = AutoModelForCausalLM.from_pretrained(root / "llama", use_safetensors=True)
+    teacher = AutoModelForCausalLM.from_pretrained(root / "llama-full", use_safetensors=True)
+    p = {name: logits(m).softmax(-1)[0, 0, 4].item() for name, m in
+         [("base", base), ("teacher", teacher), ("student", PeftModel.from_pretrained(
+             AutoModelForCausalLM.from_pretrained(root / "llama", use_safetensors=True), output))]}
+    assert p["base"] < p["student"] and p["base"] < p["teacher"], p
+    print(f"distillation moved the target probability {p['base']:.4f} -> {p['student']:.4f} "
+          f"(teacher {p['teacher']:.4f})", flush=True)
+
+
 def check_final_eval_failure(binary, root):
     output = root / "merged"
     scorer = root / "reward"
@@ -341,3 +364,4 @@ if __name__ == "__main__":
         check_adapter(sys.argv[1], root)
         check_evaluation_options(sys.argv[1], root)
         check_prompts_per_step(sys.argv[1], root)
+        check_distillation(sys.argv[1], root)
