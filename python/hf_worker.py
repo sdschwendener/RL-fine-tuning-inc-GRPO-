@@ -438,12 +438,15 @@ class Worker:
         samples = generated[:, len(prompt):]
         rollouts = []
         for completion, old in zip(samples.tolist(), old_logs.tolist()):
-            end = next((i + 1 for i, token in enumerate(completion) if token in self.eos), len(completion))
+            end = next((i + 1 for i, token in enumerate(completion) if token in self.eos), None)
+            stopped = end is not None
+            end = end or len(completion)
             completion = completion[:end]
             rollouts.append({
                 "tokens": completion,
                 "old": old[:end],
                 "text": self.reward_text(completion),
+                "stopped": stopped,
             })
         return rollouts
 
