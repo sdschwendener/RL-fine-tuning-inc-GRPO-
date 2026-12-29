@@ -100,6 +100,7 @@ and use prompts of varied difficulty.
 | Find prompts that are too easy or too hard | Set `eval_rewards` to a file for the mean reward of each evaluation prompt. With `"steps": 0`, the engine evaluates without training. |
 | Resume training | Set `checkpoint_dir` and `checkpoint_every`. Later, point `resume_from` at a step directory and set `steps` to the desired total. |
 | Start from a LoRA adapter | Set `"adapter"` to a PEFT adapter folder trained on `model`, with `"mode": "lora"`. Training continues that adapter, and with `"steps": 0` and an `eval_dataset` the job only evaluates it. |
+| Control evaluation sampling | `eval_temperature` (default 1.0; 0 decodes greedily) and `eval_top_p` apply to evaluation only; training always samples at 1.0. `eval_answers` names a JSON-lines file that receives every evaluation answer with its prompt index and reward. Set `rollout_batch_size` to sample a prompt's answers in one batch. |
 
 ## Compatibility
 

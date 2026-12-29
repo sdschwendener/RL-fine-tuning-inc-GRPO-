@@ -407,6 +407,11 @@ class Worker:
             previous = scores
             return scores
 
+        # Training samples the policy itself (temperature 1.0); only evaluation
+        # requests other settings. Greedy decoding gives one answer, repeated.
+        temperature, top_p = request.get("temperature", 1.0), request.get("top_p", 1.0)
+        greedy = temperature == 0
+        sampling = {} if greedy else {"top_k": 0, "top_p": top_p, "temperature": temperature}
         # Transformers fills unset sampling settings from the checkpoint config.
         # Score and sample the same policy, independent of its inference defaults.
         base.generation_config = GenerationConfig()
@@ -416,22 +421,23 @@ class Worker:
                 attention_mask=torch.ones_like(ids),
                 logits_processor=[record],
                 generation_config=GenerationConfig(
-                    do_sample=True,
-                    top_k=0,
-                    top_p=1.0,
-                    temperature=1.0,
+                    do_sample=not greedy,
+                    **sampling,
                     eos_token_id=sorted(self.eos) or None,
                     pad_token_id=self.pad,
                     max_new_tokens=request["length"],
-                    num_return_sequences=request["count"],
+                    num_return_sequences=1 if greedy else request["count"],
                 ),
             )
         finally:
             base.generation_config = original
-        samples = generated[:, len(prompt):]
         record(generated, None)
+        old_logs = torch.cat(selected, dim=1)
+        if greedy:
+            generated, old_logs = generated.expand(request["count"], -1), old_logs.expand(request["count"], -1)
+        samples = generated[:, len(prompt):]
         rollouts = []
-        for completion, old in zip(samples.tolist(), torch.cat(selected, dim=1).tolist()):
+        for completion, old in zip(samples.tolist(), old_logs.tolist()):
             end = next((i + 1 for i, token in enumerate(completion) if token in self.eos), len(completion))
             completion = completion[:end]
             rollouts.append({
